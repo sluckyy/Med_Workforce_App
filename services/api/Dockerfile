@@ -16,6 +16,14 @@ COPY packages/canonical-model packages/canonical-model
 COPY services/api services/api
 RUN npm run prisma:generate --workspace services/api
 RUN npm run build --workspace services/api
+# npm nests a package under services/api/node_modules instead of hoisting
+# it when a conflicting version of one of its own dependencies already
+# sits at the root. The runtime stage used to copy that nested tree on top
+# of the root one as a second COPY layer; since the dependency upgrade
+# ACR's builder fails to export the image at exactly that overlay ("layer
+# does not exist"), twice in a row. Merging here, in the build stage, and
+# copying the result once avoids the overlapping layers altogether.
+RUN cp -a services/api/node_modules/. node_modules/ 2>/dev/null || true
 
 FROM node:20-alpine
 # clamav pulls in clamd (clamav-daemon), clamscan/sigtool
@@ -24,15 +32,10 @@ FROM node:20-alpine
 RUN apk add --no-cache openssl clamav freshclam
 WORKDIR /app
 # npm workspaces hoist most dependencies to the repo root, so the runtime
-# image needs that whole tree. This also keeps the `prisma` CLI binary
-# available for `prisma migrate deploy` at container start below. A
-# package can still end up nested under services/api/node_modules instead
-# of hoisted (npm's dedupe rules nest a dependency when a conflicting
-# version of one of ITS OWN dependencies already sits at the root — e.g.
-# @fastify/multipart nested because of @fastify/busboy), so that directory
-# is copied on top of (merged into) the root one rather than skipped.
+# image needs that whole tree (merged with services/api's nested packages
+# in the build stage above). This also keeps the `prisma` CLI binary
+# available for `prisma migrate deploy` at container start below.
 COPY --from=build /repo/node_modules ./node_modules
-COPY --from=build /repo/services/api/node_modules ./node_modules
 COPY --from=build /repo/services/api/dist ./dist
 COPY --from=build /repo/services/api/prisma ./prisma
 COPY --from=build /repo/services/api/package.json ./package.json
