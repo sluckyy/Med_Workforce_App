@@ -465,6 +465,10 @@ model RoleTemplate {
   code                    String // e.g. ED_SENIOR, RURAL_GENERALIST_OBSTETRICS
   name                    String
   serviceType             String?
+  // Engagement category (e.g. "ED", "RURAL_GENERALIST"): the key an
+  // AgencyAgreement.category and Agency.categoriesJson are matched on.
+  // A Vacancy may override it.
+  category                String?
   deliveryMode            DeliveryMode @default(IN_PERSON) // v0.3 addendum §4
   version                 Int          @default(1)
   status                  String       @default("DRAFT")
@@ -686,6 +690,8 @@ model Vacancy {
   roleTemplateId          String
   roleTemplate            RoleTemplate    @relation(fields: [roleTemplateId], references: [id])
   deliveryMode            DeliveryMode    @default(IN_PERSON) // v0.3 addendum §4 — may override RoleTemplate default
+  // Overrides RoleTemplate.category for agreement/agency matching.
+  category                String?
   startAt                 DateTime
   endAt                   DateTime
   status                  VacancyStatus   @default(DRAFT)
@@ -703,6 +709,7 @@ model Vacancy {
   eligibilityAssessments EligibilityAssessment[]
   bookings               Booking[]
   sourcingRuns           SourcingRun[]
+  agencyProposals        AgencyProposal[]
 
   @@index([organisationId])
   @@index([facilityId])
@@ -948,15 +955,27 @@ model AgencyProposal {
   sourcingRunId           String?
   agencyId                String
   agency                  Agency               @relation(fields: [agencyId], references: [id])
-  candidateId             String               @unique
-  candidate               Candidate            @relation(fields: [candidateId], references: [id])
+  // The vacancy, held directly so a proposal for a candidate who is not
+  // yet a registered practitioner (no Candidate row yet) still knows what
+  // it is for. Null only on rows created before this column existed.
+  vacancyId               String?
+  vacancy                 Vacancy?             @relation(fields: [vacancyId], references: [id])
+  // Null while the represented candidate has not registered; filled in by
+  // modules/commercial's resolveRepresentedProposals when they do.
+  candidateId             String?              @unique
+  candidate               Candidate?           @relation(fields: [candidateId], references: [id])
   practitionerId          String?
+  // Lower-cased email the represented candidate is expected to register
+  // with — the key resolution matches on.
+  representedEmail        String?
   representedIdentityJson Json?
   rateFeeSnapshotJson     Json?
   status                  AgencyProposalStatus @default(SUBMITTED)
   submittedAt             DateTime             @default(now())
 
   @@index([agencyId])
+  @@index([vacancyId])
+  @@index([representedEmail])
 }
 
 enum AgencyProposalStatus {

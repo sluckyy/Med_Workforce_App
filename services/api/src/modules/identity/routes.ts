@@ -6,6 +6,7 @@ import { prisma } from "../../prisma.js";
 import { env } from "../../config/env.js";
 import { recordAuditEvent } from "../audit/index.js";
 import { notifyInBackground } from "../notifications/index.js";
+import { resolveRepresentedProposals } from "../commercial/routes.js";
 import { hashPassword, verifyPassword } from "./password.js";
 import { clearAuthFailures, isTemporarilyLocked, recordAuthFailure } from "./lockout.js";
 import { clearRefreshCookie, CSRF_HEADER, deliverSession, REFRESH_COOKIE, refreshCookieOptions } from "./session.js";
@@ -141,6 +142,14 @@ export function registerIdentityRoutes(app: FastifyInstance) {
         resourceId: user.id,
         outcome: "success",
       });
+      // An agency may already have put this person forward by email; those
+      // proposals become real candidacies now (modules/commercial). Never
+      // load-bearing for registration itself.
+      try {
+        await resolveRepresentedProposals(prisma, practitioner);
+      } catch (err) {
+        request.log.error(err, "resolving represented agency proposals failed");
+      }
 
       const session = await issueSession(user.id, practitioner.id);
       reply.code(201).send({

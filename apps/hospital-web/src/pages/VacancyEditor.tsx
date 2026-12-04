@@ -17,14 +17,45 @@ interface Facility {
   name: string;
 }
 
+interface Sourcing {
+  policyName: string | null;
+  stage: string;
+  audience: string;
+  stageEnteredAt: string | null;
+  nextStageAt: string | null;
+  isLastStage: boolean;
+  directApplicantsAdmitted: boolean;
+  agenciesAdmitted: boolean;
+}
+
 interface Vacancy {
   id: string;
   status: string;
   startAt: string;
   endAt: string;
   deliveryMode: string;
+  category: string | null;
+  sourcingPolicyId: string | null;
+  sourcing: Sourcing;
   facility: { id: string; name: string };
   roleTemplate: { id: string; code: string; name: string };
+}
+
+interface SourcingPolicy {
+  id: string;
+  name: string;
+  status: string;
+  stages: Array<{ audience: string; durationHours?: number }>;
+}
+
+const AUDIENCE_LABEL: Record<string, string> = {
+  DIRECT_POOL: "direct applicants only",
+  PANEL_AGENCY: "agencies only",
+  ALL: "open to all",
+};
+
+function describeStages(stages: SourcingPolicy["stages"]) {
+  return stages.map((st) => (st.durationHours ? `${st.audience} (${st.durationHours}h)` : st.audience)).join(" → ");
 }
 
 const EVALUATOR_OPTIONS = [
@@ -42,20 +73,23 @@ export default function VacancyEditor() {
   const [roleTemplates, setRoleTemplates] = useState<RoleTemplate[]>([]);
   const [facilities, setFacilities] = useState<Facility[]>([]);
   const [vacancies, setVacancies] = useState<Vacancy[]>([]);
+  const [policies, setPolicies] = useState<SourcingPolicy[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const reload = useCallback(async () => {
     if (!activeOrgId) return;
     try {
-      const [rts, facs, vacs] = await Promise.all([
+      const [rts, facs, vacs, pols] = await Promise.all([
         apiFetch<RoleTemplate[]>(`/v1/organisations/${activeOrgId}/role-templates`),
         apiFetch<Facility[]>(`/v1/organisations/${activeOrgId}/facilities`),
         apiFetch<Vacancy[]>(`/v1/organisations/${activeOrgId}/vacancies`),
+        apiFetch<SourcingPolicy[]>(`/v1/organisations/${activeOrgId}/sourcing-policies`),
       ]);
       setRoleTemplates(rts);
       setFacilities(facs);
       setVacancies(vacs);
+      setPolicies(pols);
       setError(null);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not load vacancy data.");
@@ -68,7 +102,7 @@ export default function VacancyEditor() {
     reload();
   }, [reload]);
 
-  async function transitionVacancy(id: string, action: "approve" | "open-for-candidates") {
+  async function transitionVacancy(id: string, action: "approve" | "open-for-candidates" | "sourcing/advance") {
     try {
       await apiFetch(`/v1/organisations/${activeOrgId}/vacancies/${id}/${action}`, { method: "POST" });
       await reload();
@@ -108,7 +142,15 @@ export default function VacancyEditor() {
             </div>
             <div style={{ fontSize: 12, color: "#666" }}>
               {new Date(v.startAt).toLocaleString()} – {new Date(v.endAt).toLocaleString()} · {v.deliveryMode}
+              {v.category && ` · Category: ${v.category}`}
             </div>
+            {v.status === "SOURCING" && (
+              <div style={{ fontSize: 12, color: "#444", marginTop: 4 }}>
+                Sourcing stage: <strong>{v.sourcing.stage}</strong> ({AUDIENCE_LABEL[v.sourcing.audience] ?? v.sourcing.audience})
+                {v.sourcing.policyName && ` · policy "${v.sourcing.policyName}"`}
+                {v.sourcing.nextStageAt && ` · next stage ${new Date(v.sourcing.nextStageAt).toLocaleString()}`}
+              </div>
+            )}
             <div style={{ marginTop: 6, display: "flex", gap: 8 }}>
               {v.status === "DRAFT" && (
                 <button type="button" onClick={() => transitionVacancy(v.id, "approve")} style={{ padding: "4px 8px" }}>
@@ -118,6 +160,11 @@ export default function VacancyEditor() {
               {v.status === "APPROVED" && (
                 <button type="button" onClick={() => transitionVacancy(v.id, "open-for-candidates")} style={{ padding: "4px 8px" }}>
                   Open for candidates
+                </button>
+              )}
+              {v.status === "SOURCING" && v.sourcing.policyName && !v.sourcing.isLastStage && (
+                <button type="button" onClick={() => transitionVacancy(v.id, "sourcing/advance")} style={{ padding: "4px 8px" }}>
+                  Advance sourcing stage
                 </button>
               )}
               <Link to={`/candidates?vacancyId=${v.id}`} style={{ fontSize: 13, alignSelf: "center" }}>
@@ -131,8 +178,111 @@ export default function VacancyEditor() {
         ))}
         {vacancies.length === 0 && <p style={{ color: "#666" }}>None yet.</p>}
       </ul>
-      <VacancyForm orgId={activeOrgId} roleTemplates={roleTemplates.filter((rt) => rt.defaultRequirementSetId)} facilities={facilities} onCreated={reload} />
+      <VacancyForm
+        orgId={activeOrgId}
+        roleTemplates={roleTemplates.filter((rt) => rt.defaultRequirementSetId)}
+        facilities={facilities}
+        policies={policies.filter((p) => p.status === "PUBLISHED")}
+        onCreated={reload}
+      />
+
+      <h3 style={{ marginTop: 32, fontSize: 15 }}>Sourcing policies</h3>
+      <p style={{ fontSize: 12, color: "#666" }}>
+        Who a vacancy opens to, in order: the direct practitioner pool, the agency panel, or everyone. Each stage
+        except the last lasts a set number of hours; a vacancy with no policy opens to all at once.
+      </p>
+      <ul style={{ listStyle: "none", padding: 0 }}>
+        {policies.map((p) => (
+          <li key={p.id} style={{ fontSize: 13, padding: "6px 0", borderBottom: "1px solid #eee" }}>
+            <strong>{p.name}</strong> · {p.status} · {describeStages(p.stages)}
+          </li>
+        ))}
+        {policies.length === 0 && <p style={{ color: "#666", fontSize: 13 }}>None yet.</p>}
+      </ul>
+      <SourcingPolicyForm orgId={activeOrgId} onCreated={reload} />
     </section>
+  );
+}
+
+function SourcingPolicyForm({ orgId, onCreated }: { orgId: string; onCreated: () => Promise<void> }) {
+  const [name, setName] = useState("");
+  const [stages, setStages] = useState<Array<{ audience: string; hours: string }>>([{ audience: "DIRECT_POOL", hours: "24" }]);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  function update(i: number, patch: Partial<{ audience: string; hours: string }>) {
+    setStages(stages.map((st, j) => (j === i ? { ...st, ...patch } : st)));
+  }
+
+  async function onSubmit(event: FormEvent) {
+    event.preventDefault();
+    setSubmitting(true);
+    setError(null);
+    try {
+      // The last stage is open-ended; its hours (if typed) are ignored.
+      const body = {
+        name,
+        stages: stages.map((st, i) => ({
+          audience: st.audience,
+          ...(i < stages.length - 1 && st.hours ? { durationHours: Number(st.hours) } : {}),
+        })),
+      };
+      const policy = await apiFetch<{ id: string }>(`/v1/organisations/${orgId}/sourcing-policies`, { method: "POST", body: JSON.stringify(body) });
+      await apiFetch(`/v1/organisations/${orgId}/sourcing-policies/${policy.id}/publish`, { method: "POST" });
+      setName("");
+      setStages([{ audience: "DIRECT_POOL", hours: "24" }]);
+      await onCreated();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not create this policy.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <form
+      onSubmit={onSubmit}
+      style={{ border: "1px dashed #bbb", borderRadius: 6, padding: 12, marginTop: 8, display: "flex", flexDirection: "column", gap: 8, maxWidth: 480 }}
+    >
+      <strong style={{ fontSize: 14 }}>Create a sourcing policy</strong>
+      <input placeholder="Policy name" value={name} onChange={(e) => setName(e.target.value)} required style={{ padding: 6 }} />
+      {stages.map((st, i) => (
+        <div key={i} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+          <span style={{ width: 56 }}>Stage {i + 1}</span>
+          <select value={st.audience} onChange={(e) => update(i, { audience: e.target.value })} aria-label={`Stage ${i + 1} audience`} style={{ padding: 4 }}>
+            <option value="DIRECT_POOL">Direct pool</option>
+            <option value="PANEL_AGENCY">Panel agencies</option>
+            <option value="ALL">All</option>
+          </select>
+          {i < stages.length - 1 ? (
+            <input
+              type="number"
+              min={1}
+              value={st.hours}
+              onChange={(e) => update(i, { hours: e.target.value })}
+              aria-label={`Stage ${i + 1} hours`}
+              placeholder="hours"
+              required
+              style={{ width: 80, padding: 4 }}
+            />
+          ) : (
+            <span style={{ color: "#666" }}>open-ended</span>
+          )}
+          {stages.length > 1 && (
+            <button type="button" onClick={() => setStages(stages.filter((_, j) => j !== i))} style={{ padding: "2px 6px" }}>
+              Remove
+            </button>
+          )}
+        </div>
+      ))}
+      <button type="button" onClick={() => setStages([...stages, { audience: "ALL", hours: "" }])} style={{ padding: "4px 8px", alignSelf: "flex-start" }} disabled={stages.length >= 6}>
+        Add stage
+      </button>
+      {error && <p style={{ color: "#a33", fontSize: 13, margin: 0 }}>{error}</p>}
+      <button type="submit" disabled={submitting} style={{ padding: 8, alignSelf: "flex-start" }}>
+        {submitting ? "Creating…" : "Create and publish policy"}
+      </button>
+    </form>
   );
 }
 
@@ -147,6 +297,7 @@ function RoleTemplateForm({
 }) {
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
+  const [category, setCategory] = useState("");
   const [evaluatorIndex, setEvaluatorIndex] = useState(0);
   const [paramValue, setParamValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -166,7 +317,7 @@ function RoleTemplateForm({
     try {
       const rt = await apiFetch<{ id: string }>(`/v1/organisations/${orgId}/role-templates`, {
         method: "POST",
-        body: JSON.stringify({ code, name }),
+        body: JSON.stringify({ code, name, ...(category ? { category } : {}) }),
       });
       const rs = await apiFetch<{ id: string }>(`/v1/organisations/${orgId}/role-templates/${rt.id}/requirement-sets`, {
         method: "POST",
@@ -208,6 +359,7 @@ function RoleTemplateForm({
       </p>
       <input placeholder="Code (e.g. ED_SENIOR)" value={code} onChange={(e) => setCode(e.target.value)} required style={{ padding: 6 }} />
       <input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} required style={{ padding: 6 }} />
+      <input placeholder="Category for agency matching (optional, e.g. ED)" value={category} onChange={(e) => setCategory(e.target.value)} style={{ padding: 6 }} />
       <select value={evaluatorIndex} onChange={(e) => selectEvaluator(Number(e.target.value))} style={{ padding: 6 }}>
         {EVALUATOR_OPTIONS.map((opt, i) => (
           <option key={`${opt.value}-${opt.type}`} value={i}>
@@ -245,17 +397,21 @@ function VacancyForm({
   orgId,
   roleTemplates,
   facilities,
+  policies,
   onCreated,
 }: {
   orgId: string;
   roleTemplates: RoleTemplate[];
   facilities: Facility[];
+  policies: SourcingPolicy[];
   onCreated: () => Promise<void>;
 }) {
   const [roleTemplateId, setRoleTemplateId] = useState("");
   const [facilityId, setFacilityId] = useState("");
   const [startAt, setStartAt] = useState("");
   const [endAt, setEndAt] = useState("");
+  const [category, setCategory] = useState("");
+  const [sourcingPolicyId, setSourcingPolicyId] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -266,10 +422,18 @@ function VacancyForm({
     try {
       await apiFetch(`/v1/organisations/${orgId}/vacancies`, {
         method: "POST",
-        body: JSON.stringify({ roleTemplateId, facilityId, startAt, endAt }),
+        body: JSON.stringify({
+          roleTemplateId,
+          facilityId,
+          startAt,
+          endAt,
+          ...(category ? { category } : {}),
+          ...(sourcingPolicyId ? { sourcingPolicyId } : {}),
+        }),
       });
       setStartAt("");
       setEndAt("");
+      setCategory("");
       await onCreated();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not create vacancy.");
@@ -314,6 +478,18 @@ function VacancyForm({
       <label style={{ fontSize: 12 }}>
         End
         <input type="datetime-local" value={endAt} onChange={(e) => setEndAt(e.target.value)} required style={{ display: "block", padding: 6, width: "100%" }} />
+      </label>
+      <input placeholder="Category (optional, e.g. ED)" value={category} onChange={(e) => setCategory(e.target.value)} style={{ padding: 6 }} />
+      <label style={{ fontSize: 12 }}>
+        Sourcing policy
+        <select value={sourcingPolicyId} onChange={(e) => setSourcingPolicyId(e.target.value)} style={{ display: "block", padding: 6, width: "100%" }}>
+          <option value="">None — open to all at once</option>
+          {policies.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
       </label>
       {error && <p style={{ color: "#a33", fontSize: 13, margin: 0 }}>{error}</p>}
       <button type="submit" disabled={submitting || disabled} style={{ padding: 8, alignSelf: "flex-start" }}>

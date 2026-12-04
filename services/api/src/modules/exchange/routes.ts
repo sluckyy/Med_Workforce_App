@@ -8,7 +8,8 @@ import type { Occurrence } from "../preferences/recurrence.js";
 import { env } from "../../config/env.js";
 import { notifyInBackground } from "../notifications/index.js";
 import { evaluateRequirementSet } from "../eligibility/evaluators.js";
-import { findActiveAgreement } from "../commercial/agreements.js";
+import { engagementCategory, findActiveAgreement } from "../commercial/agreements.js";
+import { audienceAdmits, resolveSourcingState, serializeSourcingState, startSourcingRun } from "../commercial/sourcing.js";
 
 // Matches the spec's Medical Workforce persona: "Vacancies, sourcing,
 // candidate review, booking" (§3). Read access is a bit broader (shared
@@ -32,6 +33,12 @@ const createVacancyBody = z.object({
   endAt: z.coerce.date(),
   deliveryMode: z.enum(["IN_PERSON", "TELEHEALTH_SYNCHRONOUS", "HYBRID"]).optional(),
   reasonCode: z.string().min(1).optional(),
+  // Engagement category for agreement / agency matching; defaults to the
+  // role template's.
+  category: z.string().min(1).max(60).optional(),
+  // A PUBLISHED SourcingPolicy of this organisation; its cascade starts
+  // when the vacancy opens for candidates. None means open to all at once.
+  sourcingPolicyId: z.string().uuid().optional(),
 });
 
 function serializeVacancy(v: {
@@ -41,8 +48,10 @@ function serializeVacancy(v: {
   endAt: Date;
   deliveryMode: string;
   reasonCode: string | null;
+  category: string | null;
+  sourcingPolicyId: string | null;
   facility: { id: string; name: string };
-  roleTemplate: { id: string; code: string; name: string; defaultRequirementSetId: string | null };
+  roleTemplate: { id: string; code: string; name: string; category: string | null; defaultRequirementSetId: string | null };
   organisation: { id: string; name: string };
 }) {
   return {
@@ -52,10 +61,18 @@ function serializeVacancy(v: {
     endAt: v.endAt,
     deliveryMode: v.deliveryMode,
     reasonCode: v.reasonCode,
+    category: engagementCategory(v, v.roleTemplate),
+    sourcingPolicyId: v.sourcingPolicyId,
     facility: v.facility,
     roleTemplate: { id: v.roleTemplate.id, code: v.roleTemplate.code, name: v.roleTemplate.name },
     organisation: v.organisation,
   };
+}
+
+// The same, plus where the vacancy's sourcing cascade stands right now
+// (modules/commercial/sourcing) — which audience it is open to.
+async function withSourcing(v: Parameters<typeof serializeVacancy>[0]) {
+  return { ...serializeVacancy(v), sourcing: serializeSourcingState(await resolveSourcingState(prisma, v.id)) };
 }
 
 const VACANCY_INCLUDE = {
@@ -94,7 +111,17 @@ export function registerExchangeRoutes(app: FastifyInstance) {
         reply.code(400).send({ error: "Unknown facility for this organisation" });
         return;
       }
-
+      if (rest.sourcingPolicyId) {
+        const policy = await prisma.sourcingPolicy.findUnique({ where: { id: rest.sourcingPolicyId } });
+        if (!policy || policy.orgId !== organisationId) {
+          reply.code(400).send({ error: "Unknown sourcing policy for this organisation" });
+          return;
+        }
+        if (policy.status !== "PUBLISHED") {
+          reply.code(409).send({ error: "Sourcing policy is not PUBLISHED" });
+          return;
+        }
+      }
       const vacancy = await prisma.vacancy.create({
         data: { organisationId, facilityId, roleTemplateId, ...rest, status: VacancyStatus.DRAFT },
         include: VACANCY_INCLUDE,
@@ -156,7 +183,9 @@ export function registerExchangeRoutes(app: FastifyInstance) {
       const result = await transitionVacancy(organisationId, id, [VacancyStatus.APPROVED], VacancyStatus.SOURCING);
       if (result.error === 404) return reply.code(404).send({ error: "Not found" });
       if (result.error === 409) return reply.code(409).send({ error: result.detail });
-      reply.send(serializeVacancy(result.updated));
+      // The cascade (if the vacancy has a policy) starts now, in its first stage.
+      await startSourcingRun(prisma, result.updated);
+      reply.send(await withSourcing(result.updated));
     },
   );
 
@@ -170,7 +199,7 @@ export function registerExchangeRoutes(app: FastifyInstance) {
         include: VACANCY_INCLUDE,
         orderBy: { createdAt: "desc" },
       });
-      reply.send(vacancies.map(serializeVacancy));
+      reply.send(await Promise.all(vacancies.map(withSourcing)));
     },
   );
 
@@ -184,7 +213,7 @@ export function registerExchangeRoutes(app: FastifyInstance) {
         reply.code(404).send({ error: "Not found" });
         return;
       }
-      reply.send(serializeVacancy(vacancy));
+      reply.send(await withSourcing(vacancy));
     },
   );
 
@@ -197,7 +226,7 @@ export function registerExchangeRoutes(app: FastifyInstance) {
       include: VACANCY_INCLUDE,
       orderBy: { startAt: "asc" },
     });
-    reply.send(vacancies.map(serializeVacancy));
+    reply.send(await Promise.all(vacancies.map(withSourcing)));
   });
 
   // A dry-run of the same evaluateRequirementSet the staff assess endpoint
@@ -291,7 +320,7 @@ export function registerExchangeRoutes(app: FastifyInstance) {
       : undefined;
     const assessed = await Promise.all(
       vacancies.map(async (v) => ({
-        ...serializeVacancy(v),
+        ...(await withSourcing(v)),
         eligibility: { status: (await selfAssess(v, practitionerId)).status },
         match: matchPreferences(v, preferences, availability),
       })),
@@ -318,7 +347,7 @@ export function registerExchangeRoutes(app: FastifyInstance) {
       selfAssess(vacancy, practitionerId),
     ]);
     reply.send({
-      ...serializeVacancy(vacancy),
+      ...(await withSourcing(vacancy)),
       rateContext: vacancy.rateContextJson,
       travelAccommodation: vacancy.travelAccommodationJson,
       candidateStatus: candidate?.status ?? null,
@@ -341,7 +370,13 @@ export function registerExchangeRoutes(app: FastifyInstance) {
       reply.code(409).send({ error: `Vacancy is not open for candidates (status: ${vacancy.status})` });
       return;
     }
-
+    const sourcing = await resolveSourcingState(prisma, id);
+    if (!audienceAdmits(sourcing.audience, "DIRECT")) {
+      reply.code(409).send({
+        error: `Vacancy is in its ${sourcing.stage} sourcing stage — not open to direct applicants${sourcing.nextStageAt ? ` until ${sourcing.nextStageAt.toISOString()}` : ""}`,
+      });
+      return;
+    }
     const practitionerId = request.authUser.practitionerId;
     const candidate = await prisma.candidate.upsert({
       where: { vacancyId_practitionerId: { vacancyId: id, practitionerId } },
@@ -549,10 +584,12 @@ export function registerExchangeRoutes(app: FastifyInstance) {
         if (candidate.sourceType === CandidateSourceType.AGENCY) {
           const proposal = await tx.agencyProposal.findUnique({ where: { candidateId: candidate.id } });
           if (proposal && proposal.status === AgencyProposalStatus.SUBMITTED) {
-            const agreement = await findActiveAgreement(tx, proposal.agencyId, new Date());
+            const roleTemplate = await tx.roleTemplate.findUnique({ where: { id: vacancy.roleTemplateId } });
+            const agreement = await findActiveAgreement(tx, proposal.agencyId, new Date(), engagementCategory(vacancy, roleTemplate));
             commercialSnapshot = {
               agencyId: proposal.agencyId,
               agreementId: agreement?.id ?? null,
+              category: agreement?.category ?? null,
               feeModel: agreement?.feeModel ?? null,
               terms: (agreement?.termsJson as Prisma.InputJsonValue | null) ?? null,
               snapshottedAt: new Date().toISOString(),

@@ -44,6 +44,8 @@ const createRoleTemplateBody = z.object({
   code: z.string().min(1),
   name: z.string().min(1),
   serviceType: z.string().min(1).optional(),
+  // Engagement category for agency/agreement matching (modules/commercial).
+  category: z.string().min(1).max(60).optional(),
   deliveryMode: z.enum(["IN_PERSON", "TELEHEALTH_SYNCHRONOUS", "HYBRID"]).optional(),
 });
 
