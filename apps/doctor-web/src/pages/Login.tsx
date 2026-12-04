@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { useAuth, ApiError } from "../lib/auth-context.js";
 
 export default function Login() {
@@ -132,6 +133,9 @@ export default function Login() {
           {submitting ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}
         </button>
       </form>
+      <p style={{ fontSize: 13, marginTop: 12 }}>
+        <Link to="/forgot-password">Forgot your password?</Link>
+      </p>
       <button
         type="button"
         onClick={() => {

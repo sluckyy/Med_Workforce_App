@@ -60,12 +60,45 @@ model User {
   practitionerId String?       @unique
   practitioner   Practitioner? @relation(fields: [practitionerId], references: [id])
 
+  // Consecutive failed password / MFA attempts since the last success.
+  // Reaching the threshold in modules/identity/lockout.ts sets
+  // lockedUntil — a temporary, self-clearing lock, distinct from the
+  // administrative UserStatus.LOCKED. The login response stays the same
+  // generic 401 either way, so an attacker can't tell "locked" from
+  // "wrong password".
+  failedLoginCount Int       @default(0)
+  lockedUntil      DateTime?
+
   lastLoginAt DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
   memberships   OrganisationMembership[]
   refreshTokens RefreshToken[]
+  accountTokens AccountToken[]
+}
+
+// One-time, single-purpose account tokens: password reset links and staff
+// invite links. Only the SHA-256 hash is stored (same hashed-at-rest
+// pattern as RefreshToken / ApprovalToken), each is consumed exactly once
+// (usedAt), and the purpose discriminator stops a reset token being
+// presented as an invite or vice versa.
+model AccountToken {
+  id        String              @id @default(uuid())
+  userId    String
+  user      User                @relation(fields: [userId], references: [id])
+  purpose   AccountTokenPurpose
+  tokenHash String              @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime            @default(now())
+
+  @@index([userId, purpose])
+}
+
+enum AccountTokenPurpose {
+  PASSWORD_RESET
+  STAFF_INVITE
 }
 
 enum UserStatus {
@@ -115,6 +148,12 @@ model RefreshToken {
   tokenHash String    @unique
   expiresAt DateTime
   revokedAt DateTime?
+  // Why it was revoked: "rotated" (normal refresh), "logout", "logout_all",
+  // "password_change", "password_reset", "reuse". Only a *rotated* token
+  // turning up again is reuse detection's signal — a token the user
+  // deliberately signed out being retried by a stale tab is not an attack,
+  // and must not end their other sessions or be audited as one.
+  revokedReason String?
   createdAt DateTime  @default(now())
 
   @@index([userId])

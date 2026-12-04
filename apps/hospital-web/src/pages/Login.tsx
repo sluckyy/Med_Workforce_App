@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { useAuth, ApiError } from "../lib/auth-context.js";
 
 export default function Login() {
@@ -110,6 +111,9 @@ export default function Login() {
           {submitting ? "Please wait…" : "Sign in"}
         </button>
       </form>
+      <p style={{ fontSize: 13, marginTop: 12 }}>
+        <Link to="/forgot-password">Forgot your password?</Link>
+      </p>
       <p style={{ fontSize: 12, color: "#666", marginTop: 24 }}>
         No self-service sign-up: organisation staff accounts are provisioned by a
         PLATFORM_SECURITY_ADMIN (docs/spec/01-technical-architecture-data-model-v0.2.docx §33).

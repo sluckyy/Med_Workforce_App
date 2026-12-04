@@ -9,6 +9,10 @@ import { hashPassword, verifyPassword } from "../identity/password.js";
 import { generateShareToken, hashShareToken, generateOtpCode } from "./tokens.js";
 
 const MAX_EXPIRY_HOURS = 24 * 30; // 30 days — "mandatory, configurable short duration"
+const MAX_OTP_FAILURES = 5;
+// Per-IP limits on the accountless recipient endpoints; @fastify/rate-limit
+// is registered with global: false in app.ts, so these opt in explicitly.
+const RECIPIENT_RATE_LIMIT = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } };
 
 const shareItemInput = z.object({
   itemType: z.enum(["CREDENTIAL", "PROCEDURAL_ENDORSEMENT"]),
@@ -243,7 +247,7 @@ export function registerSharingRoutes(app: FastifyInstance) {
     return { share: fresh };
   }
 
-  app.get("/v1/shares/view/:token", async (request, reply) => {
+  app.get("/v1/shares/view/:token", RECIPIENT_RATE_LIMIT, async (request, reply) => {
     const { token } = request.params as { token: string };
     const result = await loadViewableShareOrNull(token);
     if (result.error === 404) {
@@ -275,7 +279,7 @@ export function registerSharingRoutes(app: FastifyInstance) {
     reply.send({ recipientLabel: share.recipientLabel, otpRequired: false, ...bundle });
   });
 
-  app.post("/v1/shares/view/:token/unlock", async (request, reply) => {
+  app.post("/v1/shares/view/:token/unlock", RECIPIENT_RATE_LIMIT, async (request, reply) => {
     const { token } = request.params as { token: string };
     const result = await loadViewableShareOrNull(token);
     if (result.error === 404) {
@@ -296,6 +300,23 @@ export function registerSharingRoutes(app: FastifyInstance) {
     const valid = await verifyPassword(parsed.data.code, share.otpCodeHash);
     if (!valid) {
       await prisma.shareAccessEvent.create({ data: { shareId: share.id, event: ShareAccessEventType.FAILED } });
+      // A 6-digit code survives only a bounded number of guesses. Past the
+      // limit the share is revoked outright (visible to the doctor as
+      // REVOKED in their list, with the reason in the audit trail) and
+      // they issue a fresh one — safer than a lock that silently lifts.
+      const failures = await prisma.shareAccessEvent.count({ where: { shareId: share.id, event: ShareAccessEventType.FAILED } });
+      if (failures >= MAX_OTP_FAILURES) {
+        await prisma.credentialShare.update({ where: { id: share.id }, data: { status: ShareStatus.REVOKED } });
+        await recordAuditEvent(prisma, {
+          eventType: "sharing.share.revoke",
+          resourceType: "CredentialShare",
+          resourceId: share.id,
+          outcome: "success",
+          metadata: { reason: "otp_lockout", failures },
+        });
+        reply.code(410).send({ error: "Too many incorrect codes — this share link has been revoked. Ask the sender for a new one." });
+        return;
+      }
       reply.code(401).send({ error: "Invalid code" });
       return;
     }

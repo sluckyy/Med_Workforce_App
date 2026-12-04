@@ -82,3 +82,19 @@ export function generateRefreshToken(): { token: string; tokenHash: string } {
 export function hashRefreshToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
+
+// Password-reset and staff-invite links carry the same kind of opaque,
+// hashed-at-rest token (see the AccountToken model). Reset links are
+// short-lived because they are a full account-takeover path on their own;
+// invites last long enough to survive a weekend in an inbox.
+export const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
+export const STAFF_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function generateAccountToken(): { token: string; tokenHash: string } {
+  const token = randomBytes(32).toString("hex");
+  return { token, tokenHash: hashAccountToken(token) };
+}
+
+export function hashAccountToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}

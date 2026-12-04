@@ -98,6 +98,10 @@ async function loadTimesheetOrNull(id: string) {
   return prisma.timesheet.findUnique({ where: { id }, include: TIMESHEET_INCLUDE });
 }
 
+// Per-IP limit on the accountless approver link (the token is the only
+// credential); opt-in because @fastify/rate-limit runs with global: false.
+const APPROVER_RATE_LIMIT = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } };
+
 export function registerTimesheetRoutes(app: FastifyInstance) {
   // -------------------------------------------------------------------
   // Doctor-facing: create, edit while DRAFT, submit, resubmit, accept
@@ -533,7 +537,7 @@ export function registerTimesheetRoutes(app: FastifyInstance) {
     return { approvalToken };
   }
 
-  app.get("/v1/timesheets/approve/:token", async (request, reply) => {
+  app.get("/v1/timesheets/approve/:token", APPROVER_RATE_LIMIT, async (request, reply) => {
     const { token } = request.params as { token: string };
     const result = await loadActiveTokenOrNull(token);
     if (result.error === 404) {
@@ -547,7 +551,7 @@ export function registerTimesheetRoutes(app: FastifyInstance) {
     reply.send(serializeTimesheet(result.approvalToken.timesheet));
   });
 
-  app.post("/v1/timesheets/approve/:token", async (request, reply) => {
+  app.post("/v1/timesheets/approve/:token", APPROVER_RATE_LIMIT, async (request, reply) => {
     const { token } = request.params as { token: string };
     const result = await loadActiveTokenOrNull(token);
     if (result.error === 404) {

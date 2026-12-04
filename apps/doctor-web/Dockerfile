@@ -17,7 +17,16 @@ ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
 RUN npm run build --workspace apps/doctor-web
 
 FROM nginx:1.27-alpine
-COPY apps/doctor-web/docker/nginx.conf /etc/nginx/conf.d/default.conf
+# Served config is a template so the Content-Security-Policy's connect-src
+# can name the API host from the same API_BASE_URL the runtime config uses.
+# The base image's entrypoint renders /etc/nginx/templates/*.template with
+# envsubst into /etc/nginx/conf.d/ before nginx starts.
+COPY apps/doctor-web/docker/default.conf.template /etc/nginx/templates/default.conf.template
+COPY apps/doctor-web/docker/security-headers.inc.template /etc/nginx/templates/security-headers.inc.template
+# API_BASE_URL is set per deployment; empty here so a local `docker run`
+# without it still renders a valid (if API-less) policy.
+ENV API_BASE_URL=""
+ENV NGINX_ENVSUBST_FILTER="^API_BASE_URL$"
 COPY apps/doctor-web/docker/40-runtime-config.sh /docker-entrypoint.d/40-runtime-config.sh
 RUN chmod +x /docker-entrypoint.d/40-runtime-config.sh
 COPY --from=build /repo/apps/doctor-web/dist /usr/share/nginx/html

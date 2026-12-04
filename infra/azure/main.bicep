@@ -246,6 +246,7 @@ var apiEnv = [
   { name: 'AZURE_STORAGE_CONNECTION_STRING', secretRef: 'storage-connection-string' }
   { name: 'EVIDENCE_CONTAINER_NAME', value: evidenceContainerName }
   { name: 'DOCTOR_WEB_URL', value: doctorWebUrl }
+  { name: 'HOSPITAL_WEB_URL', value: hospitalWebUrl }
   { name: 'ACS_CONNECTION_STRING', secretRef: 'acs-connection-string' }
   { name: 'EMAIL_SENDER', value: 'DoNotReply@${emailDomain.properties.mailFromSenderDomain}' }
 ]
