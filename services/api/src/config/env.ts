@@ -20,5 +20,9 @@ export const env = {
   // Azure Communication Services Email. Unset means "no provider": sends are
   // skipped and recorded as such (modules/notifications), never faked.
   acsConnectionString: process.env.ACS_CONNECTION_STRING ?? "",
+  // 32-byte hex key for TOTP secrets at rest (modules/identity/mfa-crypto).
+  // Unset means MFA enrolment is refused and encrypted secrets are
+  // unreadable — fail closed, never plaintext.
+  mfaEncryptionKey: process.env.MFA_ENCRYPTION_KEY ?? "",
   emailSender: process.env.EMAIL_SENDER ?? "",
 };

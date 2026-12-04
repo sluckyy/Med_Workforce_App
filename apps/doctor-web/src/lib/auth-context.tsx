@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import { apiFetch, clearSession, getAccessToken, getRefreshToken, setSession, ApiError } from "./api.js";
+import { apiFetch, clearSession, setSession, tryRefresh, ApiError } from "./api.js";
 
 interface Membership {
   organisationId: string;
@@ -19,7 +19,6 @@ interface AuthUser {
 interface Session {
   user: { id: string; email: string; practitionerId: string | null };
   accessToken: string;
-  refreshToken: string;
   remainingBackupCodes?: number;
 }
 
@@ -58,13 +57,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    // On load, only try /me if we have *some* token to work with — avoids
-    // a pointless 401 round-trip for a visitor who was never logged in.
-    if (getAccessToken() || getRefreshToken()) {
-      loadMe().finally(() => setLoading(false));
-    } else {
-      setLoading(false);
-    }
+    // The access token never survives a reload (memory only), so every
+    // load asks the API for a fresh one against the httpOnly refresh
+    // cookie. One request; a visitor with no cookie gets a 401 and the
+    // sign-in screen.
+    tryRefresh()
+      .then((token) => (token ? loadMe() : undefined))
+      .finally(() => setLoading(false));
   }, [loadMe]);
 
   const login = useCallback(
@@ -76,7 +75,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if ("mfaRequired" in result) {
         return result;
       }
-      setSession(result.accessToken, result.refreshToken);
+      setSession(result.accessToken);
       await loadMe();
     },
     [loadMe],
@@ -88,7 +87,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         method: "POST",
         body: JSON.stringify({ mfaChallengeToken, code }),
       });
-      setSession(session.accessToken, session.refreshToken);
+      setSession(session.accessToken);
       await loadMe();
       return { remainingBackupCodes: session.remainingBackupCodes };
     },
@@ -101,21 +100,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         method: "POST",
         body: JSON.stringify({ email, password, displayName }),
       });
-      setSession(session.accessToken, session.refreshToken);
+      setSession(session.accessToken);
       await loadMe();
     },
     [loadMe],
   );
 
   const logout = useCallback(async () => {
-    const refreshToken = getRefreshToken();
     try {
-      if (refreshToken) {
-        await apiFetch("/v1/auth/logout", {
-          method: "POST",
-          body: JSON.stringify({ refreshToken }),
-        });
-      }
+      // The refresh token goes with the cookie; the API revokes it and
+      // clears the cookie.
+      await apiFetch("/v1/auth/logout", { method: "POST", body: "{}" });
     } catch {
       // Best-effort server-side revoke — clear the local session either way.
     }

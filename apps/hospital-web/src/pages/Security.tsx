@@ -205,13 +205,13 @@ function AccountSection() {
     setError(null);
     setMessage(null);
     try {
-      const session = await apiFetch<{ accessToken: string; refreshToken: string }>("/v1/auth/password", {
+      const session = await apiFetch<{ accessToken: string }>("/v1/auth/password", {
         method: "POST",
         body: JSON.stringify({ currentPassword, newPassword }),
       });
       // The server revoked every other session and issued this tab a fresh
       // pair; adopt it so this tab is the one that stays signed in.
-      setSession(session.accessToken, session.refreshToken);
+      setSession(session.accessToken);
       setCurrentPassword("");
       setNewPassword("");
       setMessage("Password changed. Every other device has been signed out.");

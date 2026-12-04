@@ -17,11 +17,7 @@
  * session tokens (see tokens.ts's purpose discriminator, which stops that
  * token from ever being usable as a real access token) — POST
  * /v1/auth/mfa/login exchanges it plus a TOTP or backup code for the
- * actual session. mfaSecret is stored in plaintext in the database; a
- * real deployment should envelope-encrypt it (e.g. Key Vault-wrapped DEK)
- * — documented gap, not a silent one, matching the pattern used elsewhere
- * (localStorage token storage on the frontend, no rate-limiting on MFA
- * code guesses here).
+ * actual session. mfaSecret is encrypted at rest (see below).
  *
  * Account protection (routes.ts, lockout.ts, app.ts):
  * - Per-IP rate limits on every endpoint that accepts a credential, OTP or
@@ -52,9 +48,21 @@
  *   either way, so the admin can relay it — the notification is never
  *   load-bearing.
  *
- * Remaining documented gaps: tokens live in localStorage on the web apps
- * (an httpOnly-cookie refresh token would need a CSRF design of its own);
- * rate limits are per replica; mfaSecret is stored in plaintext.
+ * Sessions (session.ts): browsers hold the refresh token only in an
+ * httpOnly, Secure, SameSite=None cookie scoped to /v1/auth, and the
+ * access token in memory; nothing session-bearing is in localStorage.
+ * Cookie-based refresh and logout require the X-Requested-With header
+ * (CSRF: a cross-site form cannot send it, and a cross-site fetch that
+ * does is preflighted and refused by CORS). Non-browser clients opt into
+ * body transport with { sessionTransport: "body" }.
+ *
+ * TOTP secrets are encrypted at rest (mfa-crypto.ts): AES-256-GCM under
+ * MFA_ENCRYPTION_KEY, with a start-up sweep for any legacy plaintext and
+ * fail-closed behaviour when no key is configured.
+ *
+ * Remaining documented gaps: rate limits are per replica; the encryption
+ * key is a Container App secret rather than a Key Vault-wrapped DEK, so
+ * rotating it means re-encrypting every secret under the new key.
  */
 import type { FastifyInstance } from "fastify";
 import { registerAuth } from "./auth.js";
