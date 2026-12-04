@@ -19,21 +19,36 @@
  * practitioner, withdraw), the staff-side review/decline loop, sourcing
  * exceptions, and Placement CRUD.
  *
+ * Sourcing cascade (sourcing.ts): a SourcingPolicy is an ordered list of
+ * audience stages (DIRECT_POOL, PANEL_AGENCY, ALL) with durations; when a
+ * vacancy with a policy opens for candidates a SourcingRun starts in the
+ * first stage, stages roll forward lazily on read as their durations
+ * elapse, and staff can advance one early. The current stage is what
+ * gates direct applications (modules/exchange) and agency proposals and
+ * what the agency portal lists. A vacancy with no policy is one ALL
+ * stage — the pre-cascade behaviour.
+ *
+ * Category matching (agreements.ts): RoleTemplate.category, overridable
+ * by Vacancy.category, is matched against Agency.categoriesJson (an
+ * agency with none listed covers everything) to decide whether an agency
+ * may propose, and against AgencyAgreement.category to pick the fee
+ * agreement snapshotted onto a proposal and a booking — a matching
+ * category wins, the agency's general (uncategorised) terms are the
+ * fallback, a different category never applies.
+ *
+ * Represented identity: an agency may propose someone who is not yet a
+ * registered practitioner by giving representedCandidate details. The
+ * proposal carries the vacancy and the email directly and has no
+ * Candidate row until that person registers with that email, at which
+ * point resolveRepresentedProposals (called from registration) creates
+ * the AGENCY_PROPOSED candidacy and links it. Until then the proposal is
+ * visible to staff as unregistered and cannot be assessed or selected.
+ *
  * Deliberately not built in this slice (documented gaps, not silent ones):
- * - SourcingPolicy/SourcingRun's staged audience cascade (direct pool vs.
- *   panel-agency-first timing) — VacancyStatus.SOURCING is used as the one
- *   stage agencies and direct applicants share, rather than adding the
- *   PANEL_AGENCY_OPEN/DIRECT_POOL_OPEN stages the spec's state machine
- *   names.
- * - AgencyAgreement.category / Agency.categoriesJson matching against a
- *   vacancy's category — neither Vacancy nor RoleTemplate carries a
- *   category field yet, so modules/commercial/agreements.ts picks
- *   whichever agreement is in its effective window rather than matching
- *   one by category.
- * - Representing a candidate who isn't yet a registered practitioner at
- *   all (the spec's "represented identity" for an unresolved external
- *   candidate) — proposal submission requires an existing Practitioner.
  * - The AN-003 agency performance dashboard (response/fill/cost rollups).
+ * - Notifying an agency when a cascade stage opens to the panel.
+ * - A represented candidate's own consent to being put forward is taken
+ *   on the agency's word; nothing confirms it with the person.
  */
 import type { FastifyInstance } from "fastify";
 import { registerCommercialRoutes } from "./routes.js";

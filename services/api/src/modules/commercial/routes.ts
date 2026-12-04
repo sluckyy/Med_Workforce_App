@@ -1,9 +1,10 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { Prisma, CandidateStatus, AgencyProposalStatus, VacancyStatus } from "@prisma/client";
+import { Prisma, CandidateStatus, AgencyProposalStatus, VacancyStatus, type PrismaClient } from "@prisma/client";
 import { prisma } from "../../prisma.js";
 import { recordAuditEvent } from "../audit/index.js";
-import { findActiveAgreement } from "./agreements.js";
+import { agencyCoversCategory, engagementCategory, findActiveAgreement } from "./agreements.js";
+import { advanceSourcingStage, audienceAdmits, resolveSourcingState, serializeSourcingState, sourcingStagesSchema } from "./sourcing.js";
 
 // Agency panel administration (register/suspend an agency, author its fee
 // agreements) is a state-level procurement authority, not tied to any one
@@ -43,7 +44,31 @@ const createAgreementBody = z.object({
 const submitProposalBody = z.object({
   vacancyId: z.string().uuid(),
   email: z.string().email(),
+  // Required when no registered practitioner has that email: the spec's
+  // "represented identity" for a candidate the agency vouches for before
+  // they have an account. Resolved to a Candidate the moment they register
+  // with that email (resolveRepresentedProposals).
+  representedCandidate: z
+    .object({
+      displayName: z.string().min(1),
+      ahpraNumber: z.string().min(1).optional(),
+      phone: z.string().min(1).optional(),
+      note: z.string().max(500).optional(),
+    })
+    .strict()
+    .optional(),
 });
+
+const createPolicyBody = z.object({
+  name: z.string().min(1),
+  stages: sourcingStagesSchema,
+  effectiveFrom: z.coerce.date().optional(),
+});
+
+// Who may author and publish an organisation's sourcing policies and move
+// a cascade on early: the workforce team that runs sourcing, or
+// procurement, which owns the panel the cascade opens to.
+const SOURCING_ROLES = ["MEDICAL_WORKFORCE", "PROCUREMENT"] as const;
 
 const sourcingExceptionBody = z.object({
   reason: z.string().min(1),
@@ -89,7 +114,202 @@ async function resolveCallerAgency(request: FastifyRequest) {
   return agency;
 }
 
+/**
+ * A represented candidate has registered: every proposal waiting on that
+ * email becomes a real Candidate (AGENCY_PROPOSED, sourced from the
+ * agency) on its vacancy and is linked to it. Called from the
+ * registration route; idempotent. Nothing is ever resolved against a
+ * different email than the agency named.
+ */
+export async function resolveRepresentedProposals(
+  db: PrismaClient,
+  practitioner: { id: string; email: string },
+): Promise<number> {
+  const pending = await db.agencyProposal.findMany({
+    where: { representedEmail: practitioner.email.trim().toLowerCase(), candidateId: null, vacancyId: { not: null } },
+  });
+  let resolved = 0;
+  for (const proposal of pending) {
+    try {
+      await db.$transaction(async (tx) => {
+        const candidate = await tx.candidate.upsert({
+          where: { vacancyId_practitionerId: { vacancyId: proposal.vacancyId!, practitionerId: practitioner.id } },
+          create: {
+            vacancyId: proposal.vacancyId!,
+            practitionerId: practitioner.id,
+            sourceType: "AGENCY",
+            sourceId: proposal.agencyId,
+            status: CandidateStatus.AGENCY_PROPOSED,
+          },
+          update: {},
+        });
+        await tx.agencyProposal.update({
+          where: { id: proposal.id },
+          data: {
+            candidateId: candidate.id,
+            practitionerId: practitioner.id,
+            representedIdentityJson: {
+              ...((proposal.representedIdentityJson as Record<string, unknown> | null) ?? {}),
+              registered: true,
+              registeredAt: new Date().toISOString(),
+            } as Prisma.InputJsonValue,
+          },
+        });
+      });
+      await recordAuditEvent(db, {
+        eventType: "commercial.proposal.resolve",
+        actorId: practitioner.id,
+        resourceType: "AgencyProposal",
+        resourceId: proposal.id,
+        outcome: "success",
+        metadata: { vacancyId: proposal.vacancyId, agencyId: proposal.agencyId },
+      });
+      resolved++;
+    } catch (err) {
+      // Another proposal already holds this candidate (one agency per
+      // candidate per vacancy): leave this one unresolved and say so.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+        await recordAuditEvent(db, {
+          eventType: "commercial.proposal.resolve",
+          actorId: practitioner.id,
+          resourceType: "AgencyProposal",
+          resourceId: proposal.id,
+          outcome: "failure",
+          metadata: { reason: "candidate already represented on this vacancy" },
+        });
+        continue;
+      }
+      throw err;
+    }
+  }
+  return resolved;
+}
+
 export function registerCommercialRoutes(app: FastifyInstance) {
+  // -------------------------------------------------------------------
+  // Sourcing policies (org-scoped) and the cascade on a vacancy
+  // -------------------------------------------------------------------
+  app.post(
+    "/v1/organisations/:organisationId/sourcing-policies",
+    { preHandler: [app.authenticate, app.requireOrgRoleAtParam("organisationId", ...SOURCING_ROLES)] },
+    async (request, reply) => {
+      const parsed = createPolicyBody.safeParse(request.body);
+      if (!parsed.success) {
+        reply.code(400).send({ error: "Invalid request", details: parsed.error.flatten() });
+        return;
+      }
+      const { organisationId } = request.params as { organisationId: string };
+      const policy = await prisma.sourcingPolicy.create({
+        data: {
+          orgId: organisationId,
+          name: parsed.data.name,
+          stagesJson: parsed.data.stages as unknown as Prisma.InputJsonValue,
+          effectiveFrom: parsed.data.effectiveFrom,
+        },
+      });
+      await recordAuditEvent(prisma, {
+        eventType: "commercial.sourcing-policy.create",
+        actorId: request.authUser!.id,
+        actingOrgId: organisationId,
+        resourceType: "SourcingPolicy",
+        resourceId: policy.id,
+        outcome: "success",
+        metadata: { stages: parsed.data.stages.map((st) => st.audience) },
+      });
+      reply.code(201).send(policy);
+    },
+  );
+
+  app.get(
+    "/v1/organisations/:organisationId/sourcing-policies",
+    { preHandler: [app.authenticate, app.requireOrgRoleAtParam("organisationId", ...SOURCING_ROLES, "FINANCE", "CREDENTIAL_OFFICER", "SCOPE_APPROVER")] },
+    async (request, reply) => {
+      const { organisationId } = request.params as { organisationId: string };
+      const policies = await prisma.sourcingPolicy.findMany({ where: { orgId: organisationId }, orderBy: { name: "asc" } });
+      reply.send(policies.map((p) => ({ id: p.id, name: p.name, version: p.version, status: p.status, stages: p.stagesJson, effectiveFrom: p.effectiveFrom })));
+    },
+  );
+
+  app.post(
+    "/v1/organisations/:organisationId/sourcing-policies/:id/publish",
+    { preHandler: [app.authenticate, app.requireOrgRoleAtParam("organisationId", ...SOURCING_ROLES)] },
+    async (request, reply) => {
+      const { organisationId, id } = request.params as { organisationId: string; id: string };
+      const policy = await prisma.sourcingPolicy.findUnique({ where: { id } });
+      if (!policy || policy.orgId !== organisationId) {
+        reply.code(404).send({ error: "Not found" });
+        return;
+      }
+      if (policy.status === "PUBLISHED") {
+        reply.code(409).send({ error: "Policy is already PUBLISHED" });
+        return;
+      }
+      const updated = await prisma.sourcingPolicy.update({
+        where: { id },
+        data: { status: "PUBLISHED", approvedBy: request.authUser!.id, effectiveFrom: policy.effectiveFrom ?? new Date() },
+      });
+      await recordAuditEvent(prisma, {
+        eventType: "commercial.sourcing-policy.publish",
+        actorId: request.authUser!.id,
+        actingOrgId: organisationId,
+        resourceType: "SourcingPolicy",
+        resourceId: id,
+        outcome: "success",
+      });
+      reply.send(updated);
+    },
+  );
+
+  app.get(
+    "/v1/organisations/:organisationId/vacancies/:id/sourcing",
+    { preHandler: [app.authenticate, app.requireOrgRoleAtParam("organisationId", ...SOURCING_ROLES, "FINANCE", "CREDENTIAL_OFFICER", "SCOPE_APPROVER")] },
+    async (request, reply) => {
+      const { organisationId, id } = request.params as { organisationId: string; id: string };
+      const vacancy = await prisma.vacancy.findUnique({ where: { id } });
+      if (!vacancy || vacancy.organisationId !== organisationId) {
+        reply.code(404).send({ error: "Not found" });
+        return;
+      }
+      const state = await resolveSourcingState(prisma, id);
+      reply.send({ ...serializeSourcingState(state), stages: state.stages, stageIndex: state.stageIndex });
+    },
+  );
+
+  // Moves the cascade to its next stage now (e.g. the direct pool has had
+  // its day; open to the panel). Audited; a no-op when the vacancy has no
+  // policy or is already in its last stage.
+  app.post(
+    "/v1/organisations/:organisationId/vacancies/:id/sourcing/advance",
+    { preHandler: [app.authenticate, app.requireOrgRoleAtParam("organisationId", ...SOURCING_ROLES)] },
+    async (request, reply) => {
+      const { organisationId, id } = request.params as { organisationId: string; id: string };
+      const vacancy = await prisma.vacancy.findUnique({ where: { id } });
+      if (!vacancy || vacancy.organisationId !== organisationId) {
+        reply.code(404).send({ error: "Not found" });
+        return;
+      }
+      if (vacancy.status !== VacancyStatus.SOURCING) {
+        reply.code(409).send({ error: `Vacancy is ${vacancy.status}, not SOURCING` });
+        return;
+      }
+      const state = await advanceSourcingStage(prisma, id);
+      if (!state) {
+        reply.code(409).send({ error: "No later sourcing stage to advance to" });
+        return;
+      }
+      await recordAuditEvent(prisma, {
+        eventType: "commercial.sourcing.advance",
+        actorId: request.authUser!.id,
+        actingOrgId: organisationId,
+        resourceType: "Vacancy",
+        resourceId: id,
+        outcome: "success",
+        metadata: { stage: state.stage },
+      });
+      reply.send(serializeSourcingState(state));
+    },
+  );
+
   // -------------------------------------------------------------------
   // Panel administration (PROCUREMENT)
   // -------------------------------------------------------------------
@@ -248,18 +468,29 @@ export function registerCommercialRoutes(app: FastifyInstance) {
       include: { facility: true, roleTemplate: true, organisation: true },
       orderBy: { startAt: "asc" },
     });
-    reply.send(
-      vacancies.map((v) => ({
+    // Only what this agency may actually propose into right now: the
+    // cascade's current stage must admit agencies, and the agency's panel
+    // categories must cover the engagement's category.
+    const visible = [];
+    for (const v of vacancies) {
+      const category = engagementCategory(v, v.roleTemplate);
+      if (!agencyCoversCategory(agency.categoriesJson, category)) continue;
+      const sourcing = await resolveSourcingState(prisma, v.id);
+      if (!audienceAdmits(sourcing.audience, "AGENCY")) continue;
+      visible.push({
         id: v.id,
         status: v.status,
         startAt: v.startAt,
         endAt: v.endAt,
         deliveryMode: v.deliveryMode,
+        category,
+        sourcing: serializeSourcingState(sourcing),
         organisation: { id: v.organisation.id, name: v.organisation.name },
         facility: { id: v.facility.id, name: v.facility.name },
         roleTemplate: { id: v.roleTemplate.id, code: v.roleTemplate.code, name: v.roleTemplate.name },
-      })),
-    );
+      });
+    }
+    reply.send(visible);
   });
 
   app.post("/v1/commercial/agency/proposals", { preHandler: app.authenticate }, async (request, reply) => {
@@ -277,9 +508,8 @@ export function registerCommercialRoutes(app: FastifyInstance) {
       reply.code(403).send({ error: `This agency's panel status is ${agency.panelStatus}, not ELIGIBLE` });
       return;
     }
-    const { vacancyId, email } = parsed.data;
-
-    const vacancy = await prisma.vacancy.findUnique({ where: { id: vacancyId } });
+    const { vacancyId, email, representedCandidate } = parsed.data;
+    const vacancy = await prisma.vacancy.findUnique({ where: { id: vacancyId }, include: { roleTemplate: true } });
     if (!vacancy) {
       reply.code(404).send({ error: "Not found" });
       return;
@@ -288,19 +518,45 @@ export function registerCommercialRoutes(app: FastifyInstance) {
       reply.code(409).send({ error: `Vacancy is not open for candidates (status: ${vacancy.status})` });
       return;
     }
-
-    // A candidate the agency wants to put forward must already be a
-    // registered practitioner — representing someone not yet in the
-    // system at all (the spec's "represented identity" for an unresolved
-    // external candidate) is a documented gap, not built in this slice.
-    const practitioner = await prisma.practitioner.findUnique({ where: { email } });
-    if (!practitioner) {
-      reply.code(404).send({ error: "No registered practitioner with that email" });
+    const sourcing = await resolveSourcingState(prisma, vacancyId);
+    if (!audienceAdmits(sourcing.audience, "AGENCY")) {
+      reply.code(409).send({
+        error: `Vacancy is in its ${sourcing.stage} sourcing stage — not open to agencies${sourcing.nextStageAt ? ` until ${sourcing.nextStageAt.toISOString()}` : ""}`,
+      });
       return;
     }
-
+    const category = engagementCategory(vacancy, vacancy.roleTemplate);
+    if (!agencyCoversCategory(agency.categoriesJson, category)) {
+      reply.code(403).send({ error: `This agency's panel registration does not cover the ${category} category` });
+      return;
+    }
+    const normalisedEmail = email.trim().toLowerCase();
+    const practitioner = await prisma.practitioner.findUnique({ where: { email: normalisedEmail } });
+    if (!practitioner && !representedCandidate) {
+      reply.code(404).send({ error: "No registered practitioner with that email — supply representedCandidate to propose them anyway" });
+      return;
+    }
     try {
       const { candidate, proposal } = await prisma.$transaction(async (tx) => {
+        const agreement = await findActiveAgreement(tx, agency.id, new Date(), category);
+        const rateFeeSnapshotJson = agreement
+          ? ({ agreementId: agreement.id, feeModel: agreement.feeModel, category: agreement.category, terms: agreement.termsJson } as Prisma.InputJsonValue)
+          : Prisma.JsonNull;
+        if (!practitioner) {
+          // Represented identity: no Candidate yet, the proposal carries
+          // what the agency vouched for and the email that will resolve it.
+          const proposal = await tx.agencyProposal.create({
+            data: {
+              agencyId: agency.id,
+              vacancyId,
+              sourcingRunId: sourcing.runId,
+              representedEmail: normalisedEmail,
+              representedIdentityJson: { email: normalisedEmail, ...representedCandidate, registered: false } as Prisma.InputJsonValue,
+              rateFeeSnapshotJson,
+            },
+          });
+          return { candidate: null, proposal };
+        }
         const candidate = await tx.candidate.upsert({
           where: { vacancyId_practitionerId: { vacancyId, practitionerId: practitioner.id } },
           create: {
@@ -312,40 +568,38 @@ export function registerCommercialRoutes(app: FastifyInstance) {
           },
           update: { status: CandidateStatus.AGENCY_PROPOSED, sourceType: "AGENCY", sourceId: agency.id },
         });
-
-        const agreement = await findActiveAgreement(tx, agency.id, new Date());
         const proposal = await tx.agencyProposal.create({
           data: {
             agencyId: agency.id,
+            vacancyId,
+            sourcingRunId: sourcing.runId,
             candidateId: candidate.id,
             practitionerId: practitioner.id,
-            representedIdentityJson: { email: practitioner.email, displayName: practitioner.displayName },
-            rateFeeSnapshotJson: agreement
-              ? ({ agreementId: agreement.id, feeModel: agreement.feeModel, terms: agreement.termsJson } as Prisma.InputJsonValue)
-              : Prisma.JsonNull,
+            representedEmail: normalisedEmail,
+            representedIdentityJson: { email: practitioner.email, displayName: practitioner.displayName, registered: true },
+            rateFeeSnapshotJson,
           },
         });
         return { candidate, proposal };
       });
-
       await recordAuditEvent(prisma, {
         eventType: "commercial.proposal.submit",
         actorId: request.authUser!.id,
         resourceType: "AgencyProposal",
         resourceId: proposal.id,
         outcome: "success",
-        metadata: { vacancyId, candidateId: candidate.id },
+        metadata: { vacancyId, candidateId: candidate?.id ?? null, represented: !candidate, category },
       });
-
       reply.code(201).send({
         id: proposal.id,
-        candidateId: candidate.id,
+        candidateId: candidate?.id ?? null,
+        registered: !!candidate,
         status: proposal.status,
         submittedAt: proposal.submittedAt,
       });
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-        reply.code(409).send({ error: "A proposal already exists for this candidate" });
+        reply.code(409).send({ error: "A proposal already exists for this candidate on this vacancy" });
         return;
       }
       throw err;
@@ -360,7 +614,10 @@ export function registerCommercialRoutes(app: FastifyInstance) {
     }
     const proposals = await prisma.agencyProposal.findMany({
       where: { agencyId: agency.id },
-      include: { candidate: { include: { vacancy: { include: { facility: true, roleTemplate: true } } } } },
+      include: {
+        candidate: true,
+        vacancy: { include: { facility: true, roleTemplate: true } },
+      },
       orderBy: { submittedAt: "desc" },
     });
     // Never the other agencies' terms — this is already scoped to the
@@ -374,15 +631,19 @@ export function registerCommercialRoutes(app: FastifyInstance) {
         submittedAt: p.submittedAt,
         representedIdentity: p.representedIdentityJson,
         rateFeeSnapshot: p.rateFeeSnapshotJson,
-        candidateStatus: p.candidate.status,
-        vacancy: {
-          id: p.candidate.vacancy.id,
-          status: p.candidate.vacancy.status,
-          startAt: p.candidate.vacancy.startAt,
-          endAt: p.candidate.vacancy.endAt,
-          facility: p.candidate.vacancy.facility.name,
-          roleTemplate: p.candidate.vacancy.roleTemplate.name,
-        },
+        // Null until a represented candidate registers.
+        candidateStatus: p.candidate?.status ?? null,
+        registered: !!p.candidate,
+        vacancy: p.vacancy
+          ? {
+              id: p.vacancy.id,
+              status: p.vacancy.status,
+              startAt: p.vacancy.startAt,
+              endAt: p.vacancy.endAt,
+              facility: p.vacancy.facility.name,
+              roleTemplate: p.vacancy.roleTemplate.name,
+            }
+          : null,
       })),
     );
   });
@@ -409,7 +670,9 @@ export function registerCommercialRoutes(app: FastifyInstance) {
 
       await prisma.$transaction([
         prisma.agencyProposal.update({ where: { id }, data: { status: AgencyProposalStatus.WITHDRAWN } }),
-        prisma.candidate.update({ where: { id: proposal.candidateId }, data: { status: CandidateStatus.WITHDRAWN } }),
+        ...(proposal.candidateId
+          ? [prisma.candidate.update({ where: { id: proposal.candidateId }, data: { status: CandidateStatus.WITHDRAWN } })]
+          : []),
       ]);
 
       await recordAuditEvent(prisma, {
@@ -441,7 +704,7 @@ export function registerCommercialRoutes(app: FastifyInstance) {
         return;
       }
       const proposals = await prisma.agencyProposal.findMany({
-        where: { candidate: { vacancyId: id } },
+        where: { OR: [{ vacancyId: id }, { candidate: { vacancyId: id } }] },
         include: { agency: { include: { organisation: true } }, candidate: true },
         orderBy: { submittedAt: "asc" },
       });
@@ -451,7 +714,10 @@ export function registerCommercialRoutes(app: FastifyInstance) {
           status: p.status,
           submittedAt: p.submittedAt,
           candidateId: p.candidateId,
-          candidateStatus: p.candidate.status,
+          // A represented candidate who has not registered yet has no
+          // Candidate row and cannot be assessed or selected until they do.
+          registered: !!p.candidate,
+          candidateStatus: p.candidate?.status ?? null,
           agencyName: p.agency.organisation.name,
           representedIdentity: p.representedIdentityJson,
           rateFeeSnapshot: p.rateFeeSnapshotJson,
@@ -479,8 +745,9 @@ export function registerCommercialRoutes(app: FastifyInstance) {
         reply.code(404).send({ error: "Not found" });
         return;
       }
-      const candidate = await prisma.candidate.findUnique({ where: { id: proposal.candidateId } });
-      if (!candidate || candidate.vacancyId !== id) {
+      const candidate = proposal.candidateId ? await prisma.candidate.findUnique({ where: { id: proposal.candidateId } }) : null;
+      const belongs = candidate ? candidate.vacancyId === id : proposal.vacancyId === id;
+      if (!belongs) {
         reply.code(404).send({ error: "Not found" });
         return;
       }
@@ -488,10 +755,9 @@ export function registerCommercialRoutes(app: FastifyInstance) {
         reply.code(409).send({ error: `Proposal is ${proposal.status}, not SUBMITTED` });
         return;
       }
-
       await prisma.$transaction([
         prisma.agencyProposal.update({ where: { id: proposalId }, data: { status: AgencyProposalStatus.DECLINED } }),
-        prisma.candidate.update({ where: { id: proposal.candidateId }, data: { status: CandidateStatus.DECLINED } }),
+        ...(candidate ? [prisma.candidate.update({ where: { id: candidate.id }, data: { status: CandidateStatus.DECLINED } })] : []),
       ]);
 
       await recordAuditEvent(prisma, {

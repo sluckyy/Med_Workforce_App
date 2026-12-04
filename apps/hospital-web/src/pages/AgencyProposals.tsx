@@ -7,8 +7,11 @@ interface StaffAgencyProposal {
   id: string;
   status: string;
   submittedAt: string;
-  candidateId: string;
-  candidateStatus: string;
+  candidateId: string | null;
+  candidateStatus: string | null;
+  // False for a represented candidate who has not registered yet — no
+  // Candidate row exists, so they cannot be assessed or selected until then.
+  registered: boolean;
   agencyName: string;
   representedIdentity: { email: string; displayName: string | null } | null;
   rateFeeSnapshot: { feeModel: string; terms: Record<string, unknown> } | null;
@@ -79,7 +82,13 @@ export default function AgencyProposals() {
               <span style={{ fontSize: 12, fontWeight: 600 }}>{p.status}</span>
             </div>
             <div style={{ fontSize: 12, color: "#666" }}>Via {p.agencyName}</div>
-            <div style={{ fontSize: 12, color: "#888" }}>Candidate status: {p.candidateStatus}</div>
+            {p.registered ? (
+              <div style={{ fontSize: 12, color: "#888" }}>Candidate status: {p.candidateStatus}</div>
+            ) : (
+              <div style={{ fontSize: 12, color: "#a67c00" }}>
+                Not yet registered — represented by the agency; assessable once they sign up with {p.representedIdentity?.email}.
+              </div>
+            )}
             {p.rateFeeSnapshot && (
               <div style={{ fontSize: 12, color: "#888" }}>
                 {p.rateFeeSnapshot.feeModel}: {JSON.stringify(p.rateFeeSnapshot.terms)}
