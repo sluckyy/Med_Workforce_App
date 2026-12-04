@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { useParams } from "react-router-dom";
 import { apiFetch, ApiError } from "../lib/api.js";
+import { getApiBaseUrl } from "../config.js";
 
 interface ShareBundle {
   recipientLabel: string | null;
   otpRequired: boolean;
+  // When the share was frozen; null only for shares that predate snapshots,
+  // which are served live and must say so.
+  snapshotAt?: string | null;
+  expiresAt?: string;
+  // Present after an OTP unlock: lets the PDF download prove the code was
+  // cleared without prompting again.
+  viewToken?: string;
+  practitioner?: { displayName: string } | null;
   credentials?: Array<{
     code: string;
     name: string;
@@ -100,10 +109,28 @@ export default function ShareView() {
     );
   }
 
+  const pdfHref = `${getApiBaseUrl()}/v1/shares/view/${token}/pdf${bundle.viewToken ? `?access=${encodeURIComponent(bundle.viewToken)}` : ""}`;
   return (
     <section style={{ maxWidth: 480, margin: "48px auto" }}>
       <h2>Shared credentials</h2>
-      {bundle.recipientLabel && <p style={{ fontSize: 13, color: "#555" }}>Shared with: {bundle.recipientLabel}</p>}
+      {bundle.practitioner && (
+        <p style={{ fontSize: 14, margin: "4px 0" }}>
+          Practitioner: <strong>{bundle.practitioner.displayName}</strong>
+        </p>
+      )}
+      {bundle.recipientLabel && <p style={{ fontSize: 13, color: "#555", margin: "4px 0" }}>Shared with: {bundle.recipientLabel}</p>}
+      <p style={{ fontSize: 12, color: "#666", margin: "4px 0 12px" }}>
+        {bundle.snapshotAt
+          ? `Snapshot taken ${new Date(bundle.snapshotAt).toLocaleString()} — later changes to the practitioner's record do not appear here.`
+          : "Live view: this share predates snapshots and reflects the practitioner's current record."}
+        {bundle.expiresAt && ` Link expires ${new Date(bundle.expiresAt).toLocaleString()}.`}
+      </p>
+      <p>
+        <a href={pdfHref} download style={{ fontSize: 14 }}>
+          Download PDF pack
+        </a>
+        <span style={{ fontSize: 12, color: "#666" }}> — watermarked for you; each download is recorded for the practitioner.</span>
+      </p>
 
       <h3 style={{ fontSize: 14 }}>Credentials</h3>
       <ul>

@@ -24,18 +24,26 @@
  * on both the doctor's list and the recipient's link, rather than needing
  * a background job.
  *
+ * A share's contents are frozen at creation (bundle.ts →
+ * CredentialShare.snapshotJson): the recipient sees what the doctor shared
+ * as the record stood then, never the live record, so a later edit,
+ * expiry or revoked verification cannot change an already-issued share.
+ * Shares created before snapshots existed fall back to a live read with a
+ * null snapshotAt, which the page and the PDF both label. The PDF pack
+ * (pdf.ts, GET /v1/shares/view/:token/pdf) renders that same snapshot,
+ * watermarked on every page with the recipient, date and share
+ * reference; an OTP share's download proves the code was cleared with the
+ * short-lived viewToken the unlock response issues. Each download is a
+ * DOWNLOAD access event in the doctor's log.
+ *
  * Deliberately not built in this slice (documented gaps, not silent
- * ones): a generated, watermarked PDF pack (the recipient view returns
- * structured JSON only, which is the "structured manifest" half of the
- * spec's "human-readable PDF pack plus structured manifest" requirement,
- * not the PDF half); any notification channel other than email, and any
- * delivery of the OTP (by design — the doctor relays it); and snapshotting the
- * bundle's contents immutably at creation time — the recipient always
- * sees the practitioner's *current* record for each included item, not a
- * frozen point-in-time copy. Immigration/visa evidence (RESTRICTED
- * sensitivity) is never auto-included by any convenience action — the
- * doctor must select it item-by-item — but nothing stops an explicit
- * choice to include it, since it's the doctor's own data to share.
+ * ones): any notification channel other than email, and any delivery of
+ * the OTP (by design — the doctor relays it); five wrong OTP codes revoke
+ * the share rather than lock it (see routes.ts). Immigration/visa
+ * evidence (RESTRICTED sensitivity) is never auto-included by any
+ * convenience action — the doctor must select it item-by-item — but
+ * nothing stops an explicit choice to include it, since it's the doctor's
+ * own data to share.
  */
 import type { FastifyInstance } from "fastify";
 import { registerSharingRoutes } from "./routes.js";
