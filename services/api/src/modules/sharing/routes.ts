@@ -1,12 +1,14 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { ShareStatus, ShareAccessEventType } from "@prisma/client";
+import { Prisma, ShareStatus, ShareAccessEventType } from "@prisma/client";
 import { prisma } from "../../prisma.js";
 import { recordAuditEvent } from "../audit/index.js";
 import { env } from "../../config/env.js";
 import { notifyInBackground } from "../notifications/index.js";
 import { hashPassword, verifyPassword } from "../identity/password.js";
-import { generateShareToken, hashShareToken, generateOtpCode } from "./tokens.js";
+import { generateShareToken, hashShareToken, generateOtpCode, signShareViewToken, verifyShareViewToken } from "./tokens.js";
+import { buildBundle, type ShareBundle } from "./bundle.js";
+import { renderCredentialPack } from "./pdf.js";
 
 const MAX_EXPIRY_HOURS = 24 * 30; // 30 days — "mandatory, configurable short duration"
 const MAX_OTP_FAILURES = 5;
@@ -61,40 +63,12 @@ async function loadShareWithLazyExpiry(id: string) {
   return share;
 }
 
-async function buildBundle(items: { itemType: string; itemId: string }[]) {
-  const credentialIds = items.filter((i) => i.itemType === "CREDENTIAL").map((i) => i.itemId);
-  const endorsementIds = items.filter((i) => i.itemType === "PROCEDURAL_ENDORSEMENT").map((i) => i.itemId);
-
-  const [credentials, endorsements] = await Promise.all([
-    credentialIds.length
-      ? prisma.practitionerCredential.findMany({ where: { id: { in: credentialIds } }, include: { definition: true } })
-      : [],
-    endorsementIds.length ? prisma.proceduralEndorsement.findMany({ where: { id: { in: endorsementIds } } }) : [],
-  ]);
-
-  // Always the practitioner's *current* record, not a frozen snapshot of
-  // what it looked like at share-creation time — a simplification worth
-  // naming (see modules/sharing/index.ts): a fuller build would snapshot
-  // the pack's contents immutably so a later credential edit can't change
-  // what an already-issued share shows.
-  return {
-    credentials: credentials.map((c) => ({
-      code: c.definition.code,
-      name: c.definition.name,
-      category: c.definition.category,
-      issuer: c.issuer,
-      referenceNumber: c.referenceNumber,
-      issueDate: c.issueDate,
-      expiryDate: c.expiryDate,
-      status: c.status,
-    })),
-    proceduralEndorsements: endorsements.map((e) => ({
-      endorsementType: e.endorsementType,
-      awardingBody: e.awardingBody,
-      awardedAt: e.awardedAt,
-      currencyStatus: e.currencyStatus,
-    })),
-  };
+// The recipient's view of a share: the snapshot taken at creation, or —
+// for shares that predate snapshots — a live read, labelled as such by a
+// null snapshotAt so neither the page nor the PDF can pass it off as frozen.
+async function bundleFor(share: { practitionerId: string; snapshotJson: unknown; snapshotAt: Date | null; items: { itemType: string; itemId: string }[] }) {
+  const bundle = (share.snapshotJson as ShareBundle | null) ?? (await buildBundle(prisma, share.practitionerId, share.items));
+  return { bundle, snapshotAt: share.snapshotAt };
 }
 
 export function registerSharingRoutes(app: FastifyInstance) {
@@ -132,7 +106,8 @@ export function registerSharingRoutes(app: FastifyInstance) {
     const { token, tokenHash } = generateShareToken();
     const otpCode = otpRequired ? generateOtpCode() : null;
     const otpHash = otpCode ? await hashPassword(otpCode) : null;
-
+    // Frozen here, once: see modules/sharing/bundle.ts.
+    const snapshot = await buildBundle(prisma, practitionerId, items);
     const share = await prisma.credentialShare.create({
       data: {
         practitionerId,
@@ -140,6 +115,8 @@ export function registerSharingRoutes(app: FastifyInstance) {
         otpRequired,
         otpCodeHash: otpHash,
         expiresAt: new Date(Date.now() + expiresInHours * 60 * 60 * 1000),
+        snapshotJson: snapshot as unknown as Prisma.InputJsonValue,
+        snapshotAt: new Date(),
         ...rest,
         items: { create: items.map((i) => ({ itemType: i.itemType, itemId: i.itemId })) },
       },
@@ -275,8 +252,47 @@ export function registerSharingRoutes(app: FastifyInstance) {
     }
 
     await prisma.shareAccessEvent.create({ data: { shareId: share.id, event: ShareAccessEventType.VIEW } });
-    const bundle = await buildBundle(share.items);
-    reply.send({ recipientLabel: share.recipientLabel, otpRequired: false, ...bundle });
+    const { bundle, snapshotAt } = await bundleFor(share);
+    reply.send({ recipientLabel: share.recipientLabel, otpRequired: false, snapshotAt, expiresAt: share.expiresAt, ...bundle });
+  });
+
+  // The PDF pack: the same snapshot, watermarked for the recipient. For an
+  // OTP share the caller proves they cleared the code with the viewToken
+  // the unlock response gave them (query string, because this is a plain
+  // download link); for a plain share the link token is the credential,
+  // exactly as for the page.
+  app.get("/v1/shares/view/:token/pdf", RECIPIENT_RATE_LIMIT, async (request, reply) => {
+    const { token } = request.params as { token: string };
+    const result = await loadViewableShareOrNull(token);
+    if (result.error === 404) {
+      reply.code(404).send({ error: "Not found" });
+      return;
+    }
+    if (result.error === 410) {
+      reply.code(410).send({ error: "This share link has expired or been revoked" });
+      return;
+    }
+    const { share } = result;
+    if (share.otpRequired) {
+      const access = (request.query as { access?: string }).access;
+      if (!access || !verifyShareViewToken(access, share.id)) {
+        reply.code(401).send({ error: "Enter the one-time code first" });
+        return;
+      }
+    }
+    const { bundle, snapshotAt } = await bundleFor(share);
+    const pdf = await renderCredentialPack(bundle, {
+      shareId: share.id,
+      recipientLabel: share.recipientLabel,
+      snapshotAt,
+      expiresAt: share.expiresAt,
+      generatedAt: new Date(),
+    });
+    await prisma.shareAccessEvent.create({ data: { shareId: share.id, event: ShareAccessEventType.DOWNLOAD } });
+    reply
+      .header("Content-Type", "application/pdf")
+      .header("Content-Disposition", `attachment; filename="credential-pack-${share.id.slice(0, 8)}.pdf"`)
+      .send(pdf);
   });
 
   app.post("/v1/shares/view/:token/unlock", RECIPIENT_RATE_LIMIT, async (request, reply) => {
@@ -322,7 +338,16 @@ export function registerSharingRoutes(app: FastifyInstance) {
     }
 
     await prisma.shareAccessEvent.create({ data: { shareId: share.id, event: ShareAccessEventType.VIEW } });
-    const bundle = await buildBundle(share.items);
-    reply.send({ recipientLabel: share.recipientLabel, otpRequired: false, ...bundle });
+    const { bundle, snapshotAt } = await bundleFor(share);
+    reply.send({
+      recipientLabel: share.recipientLabel,
+      otpRequired: false,
+      snapshotAt,
+      expiresAt: share.expiresAt,
+      // Lets the PDF download prove the OTP was cleared without a second
+      // prompt — short-lived, this share only (tokens.ts).
+      viewToken: signShareViewToken(share.id),
+      ...bundle,
+    });
   });
 }

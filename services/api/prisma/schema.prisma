@@ -1121,6 +1121,12 @@ model CredentialShare {
   otpCodeHash      String?
   expiresAt        DateTime
   status           ShareStatus  @default(ACTIVE)
+  // The pack's contents, frozen at creation (modules/sharing/bundle): what
+  // the recipient sees is what the doctor shared, not whatever the record
+  // says later. Null only on shares created before snapshots existed;
+  // those fall back to a live read and are labelled as such.
+  snapshotJson     Json?
+  snapshotAt       DateTime?
   createdAt        DateTime     @default(now())
 
   items        ShareItem[]
