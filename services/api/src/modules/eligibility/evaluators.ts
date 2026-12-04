@@ -11,6 +11,7 @@
  */
 import type { Prisma, PrismaClient, Requirement, RequirementSet } from "@prisma/client";
 import { describeRule, evaluateFatigueRules, fatigueRuleParametersSchema } from "../fatigue/rules.js";
+import { availabilityOccurrences, firstOverlap } from "../preferences/availability.js";
 
 export interface EvaluatorContext {
   prisma: PrismaClient;
@@ -155,21 +156,21 @@ const availableForWindow: Evaluator = async (requirement, ctx) => {
       explanation: requirement.unknownMessage ?? "No date window supplied to evaluate availability against",
     };
   }
-  const blocking = await ctx.prisma.availability.findFirst({
-    where: {
-      practitionerId: ctx.practitionerId,
-      status: "UNAVAILABLE",
-      startAt: { lt: ctx.window.endAt },
-      endAt: { gt: ctx.window.startAt },
-    },
-  });
+  // Explicit blocks and every occurrence of recurring ones, expanded by
+  // modules/preferences/availability — "every Tuesday night" blocks a
+  // Tuesday-night vacancy three months out.
+  const unavailable = await availabilityOccurrences(ctx.prisma, ctx.practitionerId, "UNAVAILABLE", ctx.window.startAt, ctx.window.endAt);
+  const blocking = firstOverlap(unavailable, ctx.window.startAt, ctx.window.endAt);
   if (blocking) {
+    const when = `${blocking.startAt.toISOString().slice(0, 16).replace("T", " ")}Z – ${blocking.endAt.toISOString().slice(0, 16).replace("T", " ")}Z`;
     return {
       status: "FAIL",
-      explanation: requirement.failureMessage ?? "Practitioner has declared themselves unavailable for this window",
+      explanation:
+        requirement.failureMessage ??
+        `Practitioner has declared themselves unavailable for this window (${blocking.recurring ? "recurring block, occurrence " : "block "}${when})`,
     };
   }
-  return { status: "PASS", explanation: "No declared unavailability overlaps this window" };
+  return { status: "PASS", explanation: "No declared unavailability (explicit or recurring) overlaps this window" };
 };
 
 // AREA_OF_NEED — parameters: { facilityId }. docs/addendum/v0.3-addendum.md

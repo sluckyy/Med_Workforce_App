@@ -3,6 +3,8 @@ import { z } from "zod";
 import { Prisma, CandidateStatus, VacancyStatus, BookingStatus, CandidateSourceType, AgencyProposalStatus } from "@prisma/client";
 import { prisma } from "../../prisma.js";
 import { recordAuditEvent } from "../audit/index.js";
+import { availabilityOccurrences, firstOverlap } from "../preferences/availability.js";
+import type { Occurrence } from "../preferences/recurrence.js";
 import { env } from "../../config/env.js";
 import { notifyInBackground } from "../notifications/index.js";
 import { evaluateRequirementSet } from "../eligibility/evaluators.js";
@@ -225,12 +227,25 @@ export function registerExchangeRoutes(app: FastifyInstance) {
   // name-or-code comparison, not a referential join. REGION, RATE, TRAVEL and
   // ACCOMMODATION have nothing on a Vacancy to compare against yet.
   function matchPreferences(
-    v: { deliveryMode: string; facility: { code: string; name: string }; roleTemplate: { code: string; name: string } },
+    v: { startAt: Date; endAt: Date; deliveryMode: string; facility: { code: string; name: string }; roleTemplate: { code: string; name: string } },
     preferences: Array<{ dimension: string; valueJson: Prisma.JsonValue }>,
+    availability: { unavailable: Occurrence[]; available: Occurrence[] } = { unavailable: [], available: [] },
   ) {
     const reasons: string[] = [];
     let excluded = false;
     let preferred = false;
+    // Declared availability, recurring blocks expanded (modules/preferences/
+    // availability): an UNAVAILABLE overlap excludes outright, whether or not
+    // the role's requirement set checks availability; a vacancy lying wholly
+    // inside an AVAILABLE block is a positive signal.
+    const clash = firstOverlap(availability.unavailable, v.startAt, v.endAt);
+    if (clash) {
+      excluded = true;
+      reasons.push(`You're unavailable then${clash.recurring ? " (recurring block)" : ""}`);
+    } else if (availability.available.some((o) => o.startAt <= v.startAt && o.endAt >= v.endAt)) {
+      preferred = true;
+      reasons.push("Within your declared availability");
+    }
     const norm = (s: unknown) => String(s ?? "").trim().toLowerCase();
     const names = (x: { code: string; name: string }) => new Set([norm(x.code), norm(x.name)]);
     for (const p of preferences) {
@@ -263,11 +278,22 @@ export function registerExchangeRoutes(app: FastifyInstance) {
         where: { practitionerId, OR: [{ effectiveTo: null }, { effectiveTo: { gt: new Date() } }] },
       }),
     ]);
+    // One expansion over the whole span of open vacancies, shared by every
+    // match below.
+    const span = vacancies.length
+      ? { from: vacancies[0].startAt, to: new Date(Math.max(...vacancies.map((v) => v.endAt.getTime()))) }
+      : null;
+    const availability = span
+      ? {
+          unavailable: await availabilityOccurrences(prisma, practitionerId, "UNAVAILABLE", span.from, span.to),
+          available: await availabilityOccurrences(prisma, practitionerId, "AVAILABLE", span.from, span.to),
+        }
+      : undefined;
     const assessed = await Promise.all(
       vacancies.map(async (v) => ({
         ...serializeVacancy(v),
         eligibility: { status: (await selfAssess(v, practitionerId)).status },
-        match: matchPreferences(v, preferences),
+        match: matchPreferences(v, preferences, availability),
       })),
     );
     reply.send(assessed);
