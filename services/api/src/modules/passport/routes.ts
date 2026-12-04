@@ -41,7 +41,7 @@ const declareCredentialBody = z.object({
   issueDate: z.coerce.date().optional(),
   expiryDate: z.coerce.date().optional(),
   registrationType: z.enum(REGISTRATION_TYPES).optional(),
-  attributes: z.record(z.unknown()).optional(),
+  attributes: z.record(z.string(), z.unknown()).optional(),
 });
 
 const updateCredentialBody = z
@@ -51,7 +51,7 @@ const updateCredentialBody = z
     issueDate: z.coerce.date().optional(),
     expiryDate: z.coerce.date().optional(),
     registrationType: z.enum(REGISTRATION_TYPES).optional(),
-    attributes: z.record(z.unknown()).optional(),
+    attributes: z.record(z.string(), z.unknown()).optional(),
   })
   .refine((body) => Object.keys(body).length > 0, { message: "No fields to update" });
 

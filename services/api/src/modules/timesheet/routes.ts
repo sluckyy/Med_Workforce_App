@@ -17,7 +17,7 @@ const claimBody = z.object({
   startAt: z.coerce.date(),
   endAt: z.coerce.date(),
   breakMinutes: z.number().int().min(0).default(0),
-  allowances: z.record(z.unknown()).optional(),
+  allowances: z.record(z.string(), z.unknown()).optional(),
   comment: z.string().min(1).optional(),
 });
 

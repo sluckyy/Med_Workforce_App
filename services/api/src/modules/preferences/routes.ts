@@ -13,7 +13,7 @@ const DIMENSIONS = [
 const createPreferenceBody = z.object({
   dimension: z.enum(DIMENSIONS),
   targetId: z.string().min(1).optional(),
-  value: z.record(z.unknown()).optional(),
+  value: z.record(z.string(), z.unknown()).optional(),
 });
 
 const createAvailabilityBody = z

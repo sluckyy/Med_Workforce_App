@@ -35,7 +35,7 @@ const updateAgencyBody = z
 const createAgreementBody = z.object({
   category: z.string().min(1).optional(),
   feeModel: z.enum(["PERCENT", "FIXED", "MARKUP", "OTHER"]),
-  terms: z.record(z.unknown()),
+  terms: z.record(z.string(), z.unknown()),
   effectiveFrom: z.coerce.date().optional(),
   effectiveTo: z.coerce.date().optional(),
 });

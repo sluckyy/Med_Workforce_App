@@ -55,7 +55,7 @@ const requirementInput = z.object({
   // matching evaluator implementation always resolves UNKNOWN, never an
   // optimistic PASS — see that module for the registry.
   evaluator: z.string().min(1),
-  parameters: z.record(z.unknown()).optional(),
+  parameters: z.record(z.string(), z.unknown()).optional(),
   failureMessage: z.string().min(1).optional(),
   unknownMessage: z.string().min(1).optional(),
 });
@@ -70,7 +70,7 @@ const issueScopeGrantBody = z.object({
   facilityIds: z.array(z.string().uuid()).min(1),
   effectiveFrom: z.coerce.date().optional(),
   effectiveTo: z.coerce.date().optional(),
-  restrictions: z.record(z.unknown()).optional(),
+  restrictions: z.record(z.string(), z.unknown()).optional(),
   supervisionLevel: z.string().min(1).optional(),
   decisionReference: z.string().min(1).optional(),
 });
