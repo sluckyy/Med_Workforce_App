@@ -2,6 +2,7 @@ import Fastify from "fastify";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import rateLimit from "@fastify/rate-limit";
+import cookie from "@fastify/cookie";
 import { env } from "./config/env.js";
 import { prisma } from "./prisma.js";
 import { registerIdentityModule } from "./modules/identity/index.js";
@@ -23,8 +24,16 @@ export function buildApp() {
 
   app.register(cors, {
     origin: env.corsAllowedOrigins.length > 0 ? env.corsAllowedOrigins : true,
+    // The refresh-token cookie (modules/identity/session.ts) rides on
+    // credentialed cross-origin requests from the web apps; the browser
+    // only sends it to origins this list names.
+    credentials: true,
   });
   app.register(multipart);
+  // Cookie parsing for the refresh-token cookie. Unsigned on purpose: the
+  // value is a high-entropy opaque token checked against its stored hash,
+  // so a signature would add nothing.
+  app.register(cookie);
   // Opt-in only: routes that accept a credential, a one-time token or an
   // OTP declare their own limits via `config.rateLimit` (see
   // modules/identity/routes.ts, modules/sharing/routes.ts,

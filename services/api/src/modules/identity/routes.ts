@@ -8,6 +8,8 @@ import { recordAuditEvent } from "../audit/index.js";
 import { notifyInBackground } from "../notifications/index.js";
 import { hashPassword, verifyPassword } from "./password.js";
 import { clearAuthFailures, isTemporarilyLocked, recordAuthFailure } from "./lockout.js";
+import { clearRefreshCookie, CSRF_HEADER, deliverSession, REFRESH_COOKIE, refreshCookieOptions } from "./session.js";
+import { decryptMfaSecret, encryptMfaSecret, isEncryptedMfaSecret, mfaKeyConfigured, MfaKeyUnavailableError } from "./mfa-crypto.js";
 import {
   generateAccountToken,
   generateRefreshToken,
@@ -43,8 +45,10 @@ const loginBody = z.object({
   password: z.string().min(1),
 });
 
+// refreshToken is optional: browsers present it in the cookie instead
+// (modules/identity/session.ts).
 const refreshBody = z.object({
-  refreshToken: z.string().min(1),
+  refreshToken: z.string().min(1).optional(),
 });
 
 const addMemberBody = z.object({
@@ -141,7 +145,7 @@ export function registerIdentityRoutes(app: FastifyInstance) {
       const session = await issueSession(user.id, practitioner.id);
       reply.code(201).send({
         user: { id: user.id, email: user.email, practitionerId: practitioner.id },
-        ...session,
+        ...deliverSession(request, reply, session),
       });
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
@@ -215,7 +219,7 @@ export function registerIdentityRoutes(app: FastifyInstance) {
     const session = await issueSession(user.id, user.practitionerId);
     reply.send({
       user: { id: user.id, email: user.email, practitionerId: user.practitionerId },
-      ...session,
+      ...deliverSession(request, reply, session),
     });
   });
 
@@ -245,7 +249,17 @@ export function registerIdentityRoutes(app: FastifyInstance) {
       return;
     }
 
-    const codeOk = await verifyTotpCode(parsed.data.code, user.mfaSecret);
+    let mfaSecret: string;
+    try {
+      mfaSecret = decryptMfaSecret(user.mfaSecret);
+    } catch (err) {
+      if (err instanceof MfaKeyUnavailableError) {
+        reply.code(503).send({ error: "Two-factor verification is temporarily unavailable" });
+        return;
+      }
+      throw err;
+    }
+    const codeOk = await verifyTotpCode(parsed.data.code, mfaSecret);
     let remainingBackupCodes: string[] | null = null;
     if (!codeOk) {
       const hashedCodes = (user.mfaBackupCodesHashed as string[] | null) ?? [];
@@ -280,6 +294,11 @@ export function registerIdentityRoutes(app: FastifyInstance) {
     if (remainingBackupCodes) {
       await prisma.user.update({ where: { id: user.id }, data: { mfaBackupCodesHashed: remainingBackupCodes } });
     }
+    // Lazy upgrade of a legacy plaintext secret (the start-up sweep does the
+    // same for every account; this covers one enrolled between sweeps).
+    if (!isEncryptedMfaSecret(user.mfaSecret) && mfaKeyConfigured()) {
+      await prisma.user.update({ where: { id: user.id }, data: { mfaSecret: encryptMfaSecret(mfaSecret) } });
+    }
     await recordAuditEvent(prisma, {
       eventType: "auth.mfa.verify",
       actorId: user.id,
@@ -296,7 +315,7 @@ export function registerIdentityRoutes(app: FastifyInstance) {
     const session = await issueSession(user.id, user.practitionerId);
     reply.send({
       user: { id: user.id, email: user.email, practitionerId: user.practitionerId },
-      ...session,
+      ...deliverSession(request, reply, session),
       // Surfaced so the client can nudge the user to re-enroll once
       // they're running low — losing every backup code with an
       // inaccessible authenticator is a permanent lockout.
@@ -310,12 +329,22 @@ export function registerIdentityRoutes(app: FastifyInstance) {
       reply.code(400).send({ error: "Invalid request", details: parsed.error.flatten() });
       return;
     }
-    const tokenHash = hashRefreshToken(parsed.data.refreshToken);
+    const fromCookie = !parsed.data.refreshToken;
+    const presented = parsed.data.refreshToken ?? request.cookies[REFRESH_COOKIE];
+    if (!presented) {
+      reply.code(401).send({ error: "Invalid or expired refresh token" });
+      return;
+    }
+    if (fromCookie && !request.headers[CSRF_HEADER]) {
+      // See session.ts: the header is what a cross-site form cannot send.
+      reply.code(403).send({ error: "Missing X-Requested-With header" });
+      return;
+    }
+    const tokenHash = hashRefreshToken(presented);
     const existing = await prisma.refreshToken.findUnique({
       where: { tokenHash },
       include: { user: true },
     });
-
     if (existing?.revokedAt && existing.revokedReason === "rotated" && existing.expiresAt > new Date()) {
       // Reuse detection. Every refresh rotates, so an already-rotated token
       // presented again means two parties hold it: the legitimate client
@@ -355,6 +384,11 @@ export function registerIdentityRoutes(app: FastifyInstance) {
     });
 
     const session = await issueSession(existing.user.id, existing.user.practitionerId);
+    if (fromCookie) {
+      reply.setCookie(REFRESH_COOKIE, session.refreshToken, refreshCookieOptions());
+      reply.send({ accessToken: session.accessToken });
+      return;
+    }
     reply.send(session);
   });
 
@@ -368,11 +402,14 @@ export function registerIdentityRoutes(app: FastifyInstance) {
         return;
       }
 
-      const tokenHash = hashRefreshToken(parsed.data.refreshToken);
-      await prisma.refreshToken.updateMany({
-        where: { tokenHash, userId: request.authUser!.id, revokedAt: null },
-        data: { revokedAt: new Date(), revokedReason: "logout" },
-      });
+      const presented = parsed.data.refreshToken ?? request.cookies[REFRESH_COOKIE];
+      if (presented) {
+        await prisma.refreshToken.updateMany({
+          where: { tokenHash: hashRefreshToken(presented), userId: request.authUser!.id, revokedAt: null },
+          data: { revokedAt: new Date(), revokedReason: "logout" },
+        });
+      }
+      clearRefreshCookie(reply);
 
       await recordAuditEvent(prisma, {
         eventType: "auth.logout",
@@ -390,6 +427,7 @@ export function registerIdentityRoutes(app: FastifyInstance) {
   // renew it; the client clears its own copy immediately.
   app.post("/v1/auth/logout-all", { preHandler: app.authenticate }, async (request, reply) => {
     await revokeAllRefreshTokens(request.authUser!.id, "logout_all");
+    clearRefreshCookie(reply);
     await recordAuditEvent(prisma, {
       eventType: "auth.logout_all",
       actorId: request.authUser!.id,
@@ -437,7 +475,7 @@ export function registerIdentityRoutes(app: FastifyInstance) {
       outcome: "success",
       metadata: { revokedOtherSessions: true },
     });
-    reply.send(await issueSession(user.id, user.practitionerId));
+    reply.send(deliverSession(request, reply, await issueSession(user.id, user.practitionerId)));
   });
 
   // -------------------------------------------------------------------
@@ -606,7 +644,7 @@ export function registerIdentityRoutes(app: FastifyInstance) {
     const session = await issueSession(record.userId, record.user.practitionerId);
     reply.send({
       user: { id: record.userId, email: record.user.email, practitionerId: record.user.practitionerId },
-      ...session,
+      ...deliverSession(request, reply, session),
     });
   });
 
@@ -648,8 +686,17 @@ export function registerIdentityRoutes(app: FastifyInstance) {
     // attempt, which is fine: mfaEnabled only flips true once /confirm
     // succeeds, so an abandoned enrollment never granted anything.
     const secret = generateTotpSecret();
-    await prisma.user.update({ where: { id: user.id }, data: { mfaSecret: secret } });
-
+    let stored: string;
+    try {
+      stored = encryptMfaSecret(secret);
+    } catch (err) {
+      if (err instanceof MfaKeyUnavailableError) {
+        reply.code(503).send({ error: "Two-factor authentication is not available: no encryption key is configured" });
+        return;
+      }
+      throw err;
+    }
+    await prisma.user.update({ where: { id: user.id }, data: { mfaSecret: stored } });
     reply.send({ secret, qrCodeDataUrl: await totpQrCodeDataUrl(user.email, secret) });
   });
 
@@ -668,7 +715,7 @@ export function registerIdentityRoutes(app: FastifyInstance) {
       reply.code(409).send({ error: "Call /v1/auth/mfa/enroll first" });
       return;
     }
-    if (!(await verifyTotpCode(parsed.data.code, user.mfaSecret))) {
+    if (!(await verifyTotpCode(parsed.data.code, decryptMfaSecret(user.mfaSecret)))) {
       await recordAuditEvent(prisma, {
         eventType: "auth.mfa.enable",
         actorId: user.id,
@@ -709,7 +756,7 @@ export function registerIdentityRoutes(app: FastifyInstance) {
     // Disabling MFA is itself step-up sensitive — being logged in isn't
     // enough; a current code (or a backup code) must also be presented,
     // same bar as verifying at login.
-    const codeOk = await verifyTotpCode(parsed.data.code, user.mfaSecret);
+    const codeOk = await verifyTotpCode(parsed.data.code, decryptMfaSecret(user.mfaSecret));
     const hashedCodes = (user.mfaBackupCodesHashed as string[] | null) ?? [];
     const backupOk = codeOk ? null : await consumeBackupCode(parsed.data.code, hashedCodes);
     if (!codeOk && !backupOk) {

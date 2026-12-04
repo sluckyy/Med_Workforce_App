@@ -43,6 +43,10 @@ param postgresAdminPassword string
 @description('JWT signing secret (>= 32 random characters).')
 param jwtSecretKey string
 
+@secure()
+@description('32-byte hex key for TOTP secrets at rest (modules/identity/mfa-crypto). Generate with: openssl rand -hex 32')
+param mfaEncryptionKey string
+
 @description('Container image for the API. Set by the deploy workflow; defaults to a placeholder for first deployment.')
 param apiImage string = 'mcr.microsoft.com/k8se/quickstart:latest'
 
@@ -234,6 +238,7 @@ resource communicationService 'Microsoft.Communication/communicationServices@202
 var apiSecrets = [
   { name: 'database-url', value: databaseUrl }
   { name: 'jwt-secret-key', value: jwtSecretKey }
+  { name: 'mfa-encryption-key', value: mfaEncryptionKey }
   { name: 'acr-password', value: acr.listCredentials().passwords[0].value }
   { name: 'storage-connection-string', value: storageConnectionString }
   { name: 'acs-connection-string', value: communicationService.listKeys().primaryConnectionString }
@@ -242,6 +247,7 @@ var apiSecrets = [
 var apiEnv = [
   { name: 'DATABASE_URL', secretRef: 'database-url' }
   { name: 'JWT_SECRET_KEY', secretRef: 'jwt-secret-key' }
+  { name: 'MFA_ENCRYPTION_KEY', secretRef: 'mfa-encryption-key' }
   { name: 'CORS_ALLOWED_ORIGINS', value: '${doctorWebUrl},${hospitalWebUrl}' }
   { name: 'AZURE_STORAGE_CONNECTION_STRING', secretRef: 'storage-connection-string' }
   { name: 'EVIDENCE_CONTAINER_NAME', value: evidenceContainerName }

@@ -1,29 +1,30 @@
 import { getApiBaseUrl } from "../config.js";
 
-// Tokens live in localStorage for simplicity (this is a pilot/co-design
-// demonstrator, not a hardened deployment — see README "Status" and
-// docs/addendum/v0.3-addendum.md §6). localStorage is readable by any
-// script on the page, so a real deployment should move the refresh token
-// to an httpOnly cookie before any real practitioner data goes near this.
-const ACCESS_TOKEN_KEY = "medworkforce.accessToken";
-const REFRESH_TOKEN_KEY = "medworkforce.refreshToken";
+// Session storage. The access token (15 minutes) lives only in this module
+// variable, so a page reload forgets it; the refresh token is never seen
+// by this code at all — the API keeps it in an httpOnly cookie scoped to
+// its /v1/auth routes (see modules/identity/session.ts) and the browser
+// sends it along with the refresh call below. A script injected into the
+// page therefore cannot read anything that outlives the tab. Earlier
+// builds kept both tokens in localStorage; any such leftovers are removed
+// on load, and the user simply signs in again once.
+let accessToken: string | null = null;
+try {
+  for (const key of ["medworkforce.accessToken", "medworkforce.refreshToken"]) localStorage.removeItem(key);
+} catch {
+  // storage unavailable (private mode, blocked) — nothing to clear
+}
 
 export function getAccessToken(): string | null {
-  return localStorage.getItem(ACCESS_TOKEN_KEY);
+  return accessToken;
 }
 
-export function getRefreshToken(): string | null {
-  return localStorage.getItem(REFRESH_TOKEN_KEY);
-}
-
-export function setSession(accessToken: string, refreshToken: string) {
-  localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
-  localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+export function setSession(token: string) {
+  accessToken = token;
 }
 
 export function clearSession() {
-  localStorage.removeItem(ACCESS_TOKEN_KEY);
-  localStorage.removeItem(REFRESH_TOKEN_KEY);
+  accessToken = null;
 }
 
 export class ApiError extends Error {
@@ -35,7 +36,7 @@ export class ApiError extends Error {
   }
 }
 
-async function rawFetch(path: string, options: RequestInit, accessToken: string | null) {
+async function rawFetch(path: string, options: RequestInit, token: string | null) {
   const headers = new Headers(options.headers);
   // Only set this when there's actually a body — Fastify's JSON body
   // parser rejects an empty body sent with Content-Type: application/json
@@ -46,42 +47,55 @@ async function rawFetch(path: string, options: RequestInit, accessToken: string 
   // the other exception — the browser must set its own multipart boundary,
   // so this must not stomp on that either.
   if (options.body && !(options.body instanceof FormData)) headers.set("Content-Type", "application/json");
-  if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
-  return fetch(`${getApiBaseUrl()}${path}`, { ...options, headers });
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  // The API's cookie-based refresh and logout require this header as the
+  // CSRF control: a cross-site form cannot send a custom header, and a
+  // cross-site fetch that does is preflighted and refused by CORS.
+  headers.set("X-Requested-With", "fetch");
+  // credentials: include sends the refresh cookie — only to the API's
+  // /v1/auth paths, by the cookie's own scope.
+  return fetch(`${getApiBaseUrl()}${path}`, { ...options, headers, credentials: "include" });
 }
 
-async function tryRefresh(): Promise<string | null> {
-  const refreshToken = getRefreshToken();
-  if (!refreshToken) return null;
+let refreshInFlight: Promise<string | null> | null = null;
 
-  const res = await rawFetch(
-    "/v1/auth/refresh",
-    { method: "POST", body: JSON.stringify({ refreshToken }) },
-    null,
-  );
-  if (!res.ok) {
-    clearSession();
-    return null;
+// Mints a new access token from the cookie-held refresh token. Concurrent
+// callers share one request so a burst of 401s cannot rotate the cookie
+// several times at once (the second rotation would trip reuse detection).
+export function tryRefresh(): Promise<string | null> {
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      try {
+        const res = await rawFetch("/v1/auth/refresh", { method: "POST", body: "{}" }, null);
+        if (!res.ok) {
+          clearSession();
+          return null;
+        }
+        const data = (await res.json()) as { accessToken: string };
+        setSession(data.accessToken);
+        return data.accessToken;
+      } catch {
+        return null;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
   }
-  const data = (await res.json()) as { accessToken: string; refreshToken: string };
-  setSession(data.accessToken, data.refreshToken);
-  return data.accessToken;
+  return refreshInFlight;
 }
 
 // Authenticated request helper: attaches the access token, and on a 401
 // (expired access token) transparently refreshes and retries exactly once
 // before giving up. Callers never see the refresh happen.
 export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
-  let accessToken = getAccessToken();
-  let res = await rawFetch(path, options, accessToken);
-
-  if (res.status === 401 && accessToken) {
-    accessToken = await tryRefresh();
-    if (accessToken) {
-      res = await rawFetch(path, options, accessToken);
+  let token = getAccessToken();
+  let res = await rawFetch(path, options, token);
+  if (res.status === 401 && token) {
+    token = await tryRefresh();
+    if (token) {
+      res = await rawFetch(path, options, token);
     }
   }
-
   if (!res.ok) {
     let body: unknown = null;
     try {
@@ -91,7 +105,6 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
     }
     throw new ApiError(res.status, body);
   }
-
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }

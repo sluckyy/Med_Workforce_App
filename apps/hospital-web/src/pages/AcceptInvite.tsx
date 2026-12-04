@@ -12,7 +12,6 @@ interface Invite {
 
 interface Session {
   accessToken: string;
-  refreshToken: string;
 }
 
 // Public route: a newly provisioned staff member lands here from the
@@ -55,7 +54,7 @@ export default function AcceptInvite() {
         method: "POST",
         body: JSON.stringify({ token, password }),
       });
-      setSession(session.accessToken, session.refreshToken);
+      setSession(session.accessToken);
       await refreshUser();
       navigate("/");
     } catch (err) {
