@@ -1,6 +1,7 @@
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
+import rateLimit from "@fastify/rate-limit";
 import { env } from "./config/env.js";
 import { prisma } from "./prisma.js";
 import { registerIdentityModule } from "./modules/identity/index.js";
@@ -24,20 +25,62 @@ export function buildApp() {
     origin: env.corsAllowedOrigins.length > 0 ? env.corsAllowedOrigins : true,
   });
   app.register(multipart);
+  // Opt-in only: routes that accept a credential, a one-time token or an
+  // OTP declare their own limits via `config.rateLimit` (see
+  // modules/identity/routes.ts, modules/sharing/routes.ts,
+  // modules/timesheet/routes.ts). Everything else is authenticated and
+  // unlimited. Counts are per process (in memory), so with N replicas the
+  // effective ceiling is N× the declared one — still a ceiling, and the
+  // account-level lockout in modules/identity/lockout.ts is what bounds
+  // attempts against one account regardless of source.
+  app.register(rateLimit, {
+    global: false,
+    // Behind Container Apps ingress the socket peer is the proxy; the real
+    // client is the first hop in X-Forwarded-For (set by the ingress, not
+    // trusted from arbitrary clients because the ingress overwrites it).
+    keyGenerator: (request) => {
+      const forwarded = request.headers["x-forwarded-for"];
+      const first = Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(",")[0];
+      return (first ?? request.ip).trim();
+    },
+    errorResponseBuilder: (_request, context) => ({
+      error: `Too many attempts — try again in ${context.after}`,
+      statusCode: 429,
+    }),
+  });
 
-  registerIdentityModule(app);
-  registerPassportModule(app);
-  registerScopeModule(app);
-  registerEligibilityModule(app);
-  registerAssuranceModule(app);
-  registerExchangeModule(app);
-  registerCommercialModule(app);
-  registerTimesheetModule(app);
-  registerSharingModule(app);
-  registerWorkforceAccessModule(app);
-  registerFatigueModule(app);
-  registerExperienceModule(app);
-  registerPreferencesModule(app);
+  // Response hardening for a JSON API: nothing here is a document a browser
+  // should sniff, frame or cache. (The web apps' own policies live in
+  // their nginx templates.)
+  app.addHook("onSend", async (request, reply) => {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("X-Frame-Options", "DENY");
+    reply.header("Referrer-Policy", "no-referrer");
+    reply.header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+    if (request.url.startsWith("/v1/")) reply.header("Cache-Control", "no-store");
+  });
+
+  // Routes are added once the plugins above have loaded: @fastify/rate-limit
+  // attaches per-route limits from an onRoute hook, and a route registered
+  // on the root instance before that hook exists is silently unlimited
+  // (verified: without this wrapper, config.rateLimit on a route did
+  // nothing). The modules still decorate and register against the root
+  // instance, so nothing else about them changes.
+  app.after(() => {
+    registerIdentityModule(app);
+    registerPassportModule(app);
+    registerScopeModule(app);
+    registerEligibilityModule(app);
+    registerAssuranceModule(app);
+    registerExchangeModule(app);
+    registerCommercialModule(app);
+    registerTimesheetModule(app);
+    registerSharingModule(app);
+    registerWorkforceAccessModule(app);
+    registerFatigueModule(app);
+    registerExperienceModule(app);
+    registerPreferencesModule(app);
+  });
 
   app.get("/health", async () => ({ status: "ok" }));
 

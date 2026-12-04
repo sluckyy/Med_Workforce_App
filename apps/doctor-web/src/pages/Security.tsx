@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { apiFetch, ApiError } from "../lib/api.js";
+import { apiFetch, ApiError, setSession } from "../lib/api.js";
 import { useAuth } from "../lib/auth-context.js";
 
 interface EnrollResponse {
@@ -183,6 +183,98 @@ export default function Security() {
           </button>
         </form>
       )}
+      <AccountSection />
     </section>
+  );
+}
+
+// Password change (step-up: current password required) and "sign out
+// everywhere". Both are server-side controls — see modules/identity — so
+// the page only has to call them and keep its own tokens in step.
+function AccountSection() {
+  const { logout } = useAuth();
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function onChangePassword(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const session = await apiFetch<{ accessToken: string; refreshToken: string }>("/v1/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      // The server revoked every other session and issued this tab a fresh
+      // pair; adopt it so this tab is the one that stays signed in.
+      setSession(session.accessToken, session.refreshToken);
+      setCurrentPassword("");
+      setNewPassword("");
+      setMessage("Password changed. Every other device has been signed out.");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not change the password.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function signOutEverywhere() {
+    if (!window.confirm("Sign out of every device, including this one?")) return;
+    setBusy(true);
+    try {
+      await apiFetch("/v1/auth/logout-all", { method: "POST" });
+    } catch {
+      // Best effort — the local session is cleared regardless.
+    }
+    await logout();
+  }
+
+  return (
+    <>
+      <h3 style={{ fontSize: 15, marginTop: 32 }}>Password</h3>
+      <form onSubmit={onChangePassword} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 280 }}>
+        <label>
+          Current password
+          <input
+            type="password"
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+            required
+            autoComplete="current-password"
+            style={{ display: "block", width: "100%", padding: 8, marginTop: 4 }}
+          />
+        </label>
+        <label>
+          New password
+          <input
+            type="password"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            required
+            minLength={12}
+            autoComplete="new-password"
+            style={{ display: "block", width: "100%", padding: 8, marginTop: 4 }}
+          />
+          <span style={{ fontSize: 12, color: "#666" }}>At least 12 characters.</span>
+        </label>
+        {message && <p style={{ color: "#2a6", fontSize: 13, margin: 0 }}>{message}</p>}
+        {error && <p style={{ color: "#a33", fontSize: 13, margin: 0 }}>{error}</p>}
+        <button type="submit" disabled={busy} style={{ padding: 10 }}>
+          {busy ? "Saving…" : "Change password"}
+        </button>
+      </form>
+
+      <h3 style={{ fontSize: 15, marginTop: 32 }}>Sessions</h3>
+      <p style={{ fontSize: 13, color: "#666" }}>
+        Left yourself signed in somewhere else? This ends every session on every device, including this one.
+      </p>
+      <button type="button" disabled={busy} onClick={() => void signOutEverywhere()} style={{ padding: 10 }}>
+        Sign out everywhere
+      </button>
+    </>
   );
 }

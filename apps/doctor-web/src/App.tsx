@@ -14,6 +14,8 @@ import Experience from "./pages/Experience.js";
 import Security from "./pages/Security.js";
 import ApprovalPage from "./pages/ApprovalPage.js";
 import ShareView from "./pages/ShareView.js";
+import ForgotPassword from "./pages/ForgotPassword.js";
+import ResetPassword from "./pages/ResetPassword.js";
 
 const nav = [
   { to: "/", label: "Home", end: true },
@@ -42,7 +44,11 @@ function Shell() {
   // share recipient (§21) ever has a platform account — both paths have
   // to work with no login, so they're carved out of the auth gate below
   // rather than living inside the authenticated Routes.
-  const isPublicRoute = location.pathname.startsWith("/approve/") || location.pathname.startsWith("/shares/");
+  const isPublicRoute =
+    location.pathname.startsWith("/approve/") ||
+    location.pathname.startsWith("/shares/") ||
+    location.pathname === "/forgot-password" ||
+    location.pathname.startsWith("/reset-password/");
 
   return (
     <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 720, margin: "0 auto", padding: 16 }}>
@@ -84,6 +90,8 @@ function Shell() {
           <Routes>
             <Route path="/approve/:token" element={<ApprovalPage />} />
             <Route path="/shares/:token" element={<ShareView />} />
+            <Route path="/forgot-password" element={<ForgotPassword />} />
+            <Route path="/reset-password/:token" element={<ResetPassword />} />
           </Routes>
         ) : loading ? (
           <p>Loading…</p>

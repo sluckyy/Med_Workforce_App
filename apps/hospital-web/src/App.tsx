@@ -1,6 +1,9 @@
-import { NavLink, Route, Routes } from "react-router-dom";
+import { NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { AuthProvider, useAuth } from "./lib/auth-context.js";
 import Login from "./pages/Login.js";
+import ForgotPassword from "./pages/ForgotPassword.js";
+import ResetPassword from "./pages/ResetPassword.js";
+import AcceptInvite from "./pages/AcceptInvite.js";
 import Dashboard from "./pages/Dashboard.js";
 import VacancyEditor from "./pages/VacancyEditor.js";
 import CandidateComparison from "./pages/CandidateComparison.js";
@@ -43,6 +46,15 @@ export default function App() {
 
 function Shell() {
   const { user, loading, logout } = useAuth();
+  const location = useLocation();
+  // Account bootstrap pages have no session yet by definition (an invitee
+  // has no password; a reset is for someone locked out), so they sit
+  // outside the auth gate below — same carve-out doctor-web makes for its
+  // accountless approver and share-recipient pages.
+  const isPublicRoute =
+    location.pathname === "/forgot-password" ||
+    location.pathname.startsWith("/reset-password/") ||
+    location.pathname.startsWith("/accept-invite/");
 
   return (
     <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 720, margin: "0 auto", padding: 16 }}>
@@ -78,7 +90,13 @@ function Shell() {
         )}
       </header>
       <main>
-        {loading ? (
+        {isPublicRoute ? (
+          <Routes>
+            <Route path="/forgot-password" element={<ForgotPassword />} />
+            <Route path="/reset-password/:token" element={<ResetPassword />} />
+            <Route path="/accept-invite/:token" element={<AcceptInvite />} />
+          </Routes>
+        ) : loading ? (
           <p>Loading…</p>
         ) : !user ? (
           <Login />
