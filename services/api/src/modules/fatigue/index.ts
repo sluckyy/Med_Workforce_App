@@ -27,8 +27,9 @@ import { registerFatigueRoutes } from "./routes.js";
  *   WorkEpisode event feed exists across participating LHNs.
  * - A rule must exist and be PUBLISHED for the evaluator to resolve
  *   anything beyond UNKNOWN; a rule with no limits set checks overlap only.
- *   Availability.recurrenceJson and WorkEpisode PARTNER_FEED are not
- *   consumed (no partner feed exists yet).
+ *   WorkEpisode PARTNER_FEED is not consumed (no partner feed exists yet);
+ *   recurring Availability is a modules/preferences concern (expanded
+ *   there for the availability gate and matching), not a fatigue input.
  * - FatigueAssessment (a dedicated history table for fatigue-specific
  *   checks) is modelled in the schema but not written to by this module —
  *   the standard eligibility pipeline persists its own EligibilityAssessment

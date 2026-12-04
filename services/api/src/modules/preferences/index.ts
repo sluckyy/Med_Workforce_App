@@ -20,8 +20,19 @@ import { registerPreferencesRoutes } from "./routes.js";
  * a private floor rather than a negotiating signal, and audit events record
  * the dimension touched but never the value.
  *
- * Documented gaps: Availability.recurrenceJson is stored but not expanded
- * (only explicit blocks are checked); SITE/ROLE targets are free text
+ * Recurring availability (recurrence.ts): a block's startAt/endAt is the
+ * first occurrence and recurrenceJson — strict schema: DAILY or WEEKLY,
+ * interval, byWeekday, until, IANA timeZone — says how it repeats, each
+ * occurrence keeping the anchor's wall-clock time in that zone across
+ * daylight-saving changes. availability.ts expands blocks over a range
+ * and is the single path both the AVAILABILITY eligibility evaluator and
+ * the vacancy matcher (modules/exchange) use, so "every Tuesday night"
+ * blocks a Tuesday-night vacancy months out in both places. GET
+ * /v1/practitioners/me/availability/occurrences is the calendar view of
+ * the same expansion.
+ *
+ * Documented gaps: TENTATIVE blocks inform nothing (neither a gate nor a
+ * signal — their meaning is not yet agreed); SITE/ROLE targets are free text
  * matched by name or code, not a referential join; REGION, RATE, TRAVEL and
  * ACCOMMODATION have nothing on a Vacancy to match against yet; NOTIFICATION
  * quiet hours have no effect because email is the only channel.

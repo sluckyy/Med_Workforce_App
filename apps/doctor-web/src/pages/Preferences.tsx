@@ -13,7 +13,18 @@ interface AvailabilityBlock {
   startAt: string;
   endAt: string;
   status: string;
+  recurrenceDescription: string | null;
 }
+
+const WEEKDAYS: Array<{ key: string; label: string }> = [
+  { key: "MO", label: "Mon" },
+  { key: "TU", label: "Tue" },
+  { key: "WE", label: "Wed" },
+  { key: "TH", label: "Thu" },
+  { key: "FR", label: "Fri" },
+  { key: "SA", label: "Sat" },
+  { key: "SU", label: "Sun" },
+];
 
 const DIMENSIONS: Array<{ key: string; label: string; hint: string; fields: Array<{ name: string; label: string; type?: string }> }> = [
   { key: "SITE", label: "Site", hint: "A site you prefer, or want excluded.", fields: [{ name: "name", label: "Site name" }] },
@@ -105,6 +116,7 @@ export default function Preferences() {
             <span>
               {new Date(b.startAt).toLocaleString()} – {new Date(b.endAt).toLocaleString()} ·{" "}
               <strong style={{ color: b.status === "UNAVAILABLE" ? "#a33" : b.status === "TENTATIVE" ? "#a67c00" : "#0a7a2f" }}>{b.status}</strong>
+              {b.recurrenceDescription && <span style={{ color: "#666" }}> · {b.recurrenceDescription}</span>}
             </span>
             <button type="button" onClick={() => remove(`/v1/practitioners/me/availability/${b.id}`)} style={linkButton}>
               Remove
@@ -179,17 +191,46 @@ function AvailabilityForm({ onSaved }: { onSaved: () => Promise<void> }) {
   const [startAt, setStartAt] = useState("");
   const [endAt, setEndAt] = useState("");
   const [status, setStatus] = useState("UNAVAILABLE");
+  const [repeats, setRepeats] = useState(false);
+  const [frequency, setFrequency] = useState<"WEEKLY" | "DAILY">("WEEKLY");
+  const [interval, setInterval] = useState(1);
+  const [days, setDays] = useState<Set<string>>(new Set());
+  const [until, setUntil] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  function toggleDay(key: string) {
+    const next = new Set(days);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    setDays(next);
+  }
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
     setSubmitting(true);
     setError(null);
     try {
-      await apiFetch("/v1/practitioners/me/availability", { method: "POST", body: JSON.stringify({ startAt, endAt, status }) });
+      // The first block is the anchor; the rule repeats it, keeping its
+      // local start time in the browser's own zone across DST changes.
+      const recurrence = repeats
+        ? {
+            frequency,
+            interval,
+            ...(frequency === "WEEKLY" ? { byWeekday: Array.from(days) } : {}),
+            ...(until ? { until } : {}),
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          }
+        : undefined;
+      await apiFetch("/v1/practitioners/me/availability", {
+        method: "POST",
+        body: JSON.stringify({ startAt, endAt, status, ...(recurrence ? { recurrence } : {}) }),
+      });
       setStartAt("");
       setEndAt("");
+      setRepeats(false);
+      setDays(new Set());
+      setUntil("");
       await onSaved();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not save this block.");
@@ -211,11 +252,47 @@ function AvailabilityForm({ onSaved }: { onSaved: () => Promise<void> }) {
           <input type="datetime-local" value={endAt} onChange={(e) => setEndAt(e.target.value)} required style={{ display: "block", padding: 6, width: "100%" }} />
         </label>
       </div>
-      <select value={status} onChange={(e) => setStatus(e.target.value)} style={{ padding: 6 }}>
+      <select value={status} onChange={(e) => setStatus(e.target.value)} style={{ padding: 6 }} aria-label="Block status">
         <option value="UNAVAILABLE">Unavailable</option>
         <option value="AVAILABLE">Available</option>
         <option value="TENTATIVE">Tentative</option>
       </select>
+      <label style={{ fontSize: 13 }}>
+        <input type="checkbox" checked={repeats} onChange={(e) => setRepeats(e.target.checked)} /> Repeats
+      </label>
+      {repeats && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingLeft: 12, borderLeft: "2px solid #eee" }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+            Every
+            <input
+              type="number"
+              min={1}
+              max={52}
+              value={interval}
+              onChange={(e) => setInterval(Number(e.target.value) || 1)}
+              aria-label="Repeat interval"
+              style={{ width: 56, padding: 4 }}
+            />
+            <select value={frequency} onChange={(e) => setFrequency(e.target.value as "WEEKLY" | "DAILY")} aria-label="Repeat frequency" style={{ padding: 4 }}>
+              <option value="WEEKLY">week(s)</option>
+              <option value="DAILY">day(s)</option>
+            </select>
+          </div>
+          {frequency === "WEEKLY" && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 13 }}>
+              {WEEKDAYS.map((d) => (
+                <label key={d.key}>
+                  <input type="checkbox" checked={days.has(d.key)} onChange={() => toggleDay(d.key)} /> {d.label}
+                </label>
+              ))}
+            </div>
+          )}
+          <label style={{ fontSize: 12 }}>
+            Until (optional)
+            <input type="date" value={until} onChange={(e) => setUntil(e.target.value)} style={{ display: "block", padding: 6 }} />
+          </label>
+        </div>
+      )}
       {error && <p style={{ color: "#a33", fontSize: 13, margin: 0 }}>{error}</p>}
       <button type="submit" disabled={submitting} style={{ padding: 8, alignSelf: "flex-start" }}>
         {submitting ? "Saving…" : "Save block"}
