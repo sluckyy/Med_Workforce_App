@@ -12,6 +12,7 @@ interface StaffAgencyProposal {
   // False for a represented candidate who has not registered yet — no
   // Candidate row exists, so they cannot be assessed or selected until then.
   registered: boolean;
+  consent: { status: "PENDING" | "CONFIRMED" | "DECLINED"; respondedAt: string | null };
   agencyName: string;
   representedIdentity: { email: string; displayName: string | null } | null;
   rateFeeSnapshot: { feeModel: string; terms: Record<string, unknown> } | null;
@@ -81,7 +82,12 @@ export default function AgencyProposals() {
               <strong>{p.representedIdentity?.displayName ?? p.representedIdentity?.email}</strong>
               <span style={{ fontSize: 12, fontWeight: 600 }}>{p.status}</span>
             </div>
-            <div style={{ fontSize: 12, color: "#666" }}>Via {p.agencyName}</div>
+            <div style={{ fontSize: 12, color: "#666" }}>
+              Via {p.agencyName} · candidate consent:{" "}
+              <strong style={{ color: p.consent.status === "CONFIRMED" ? "#0a7a2f" : p.consent.status === "DECLINED" ? "#a33" : "#a67c00" }}>
+                {p.consent.status.toLowerCase()}
+              </strong>
+            </div>
             {p.registered ? (
               <div style={{ fontSize: 12, color: "#888" }}>Candidate status: {p.candidateStatus}</div>
             ) : (

@@ -4,6 +4,7 @@ import Login from "./pages/Login.js";
 import ForgotPassword from "./pages/ForgotPassword.js";
 import ResetPassword from "./pages/ResetPassword.js";
 import AcceptInvite from "./pages/AcceptInvite.js";
+import AgencyPerformance from "./pages/AgencyPerformance.js";
 import Dashboard from "./pages/Dashboard.js";
 import VacancyEditor from "./pages/VacancyEditor.js";
 import CandidateComparison from "./pages/CandidateComparison.js";
@@ -29,6 +30,7 @@ const nav = [
   { to: "/timesheets", label: "Timesheets" },
   { to: "/experience", label: "Experience dashboard" },
   { to: "/agencies", label: "Agency panel" },
+  { to: "/agency-performance", label: "Agency performance" },
   { to: "/agency-portal", label: "Agency portal" },
   { to: "/placements", label: "Placements" },
   { to: "/workforce-access", label: "Workforce Access" },
@@ -110,6 +112,7 @@ function Shell() {
             <Route path="/timesheets" element={<Timesheets />} />
             <Route path="/experience" element={<ExperienceDashboard />} />
             <Route path="/agencies" element={<Agencies />} />
+            <Route path="/agency-performance" element={<AgencyPerformance />} />
             <Route path="/agency-portal" element={<AgencyPortal />} />
             <Route path="/agency-proposals" element={<AgencyProposals />} />
             <Route path="/placements" element={<Placements />} />

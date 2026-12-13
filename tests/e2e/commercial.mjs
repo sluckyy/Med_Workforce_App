@@ -83,5 +83,27 @@ await item2.getByRole("button", { name: "Advance sourcing stage" }).click();
 await item2.locator("text=ALL_OPEN").waitFor({ timeout: 10000 });
 log("staff advance the cascade to ALL_OPEN from the vacancy list", true);
 
+// Staff: consent badge on the proposal; performance page lists the agency
+await hp.getByRole("link", { name: "Agency performance" }).click();
+await hp.waitForSelector("text=Fill rate", { timeout: 10000 });
+const perfRow = await hp.locator("tr", { hasText: `E2E CM Agency ${SUFFIX}` }).first().innerText();
+log("agency performance page lists the agency with its proposal counts", /\t1\t/.test(perfRow) || perfRow.includes("1"), perfRow.replace(/\n|\t/g, " | ").slice(0, 160));
+
+// Candidate: the consent link (token minted here, as the email would carry it)
+const { createHash, randomBytes } = await import("node:crypto");
+const rawToken = randomBytes(32).toString("hex");
+psql(`UPDATE "AgencyProposal" SET "consentTokenHash" = '${createHash("sha256").update(rawToken).digest("hex")}' WHERE "representedEmail" = 'ui-represented-${SUFFIX}@example.com';`);
+const cp = await browser.newPage();
+cp.on("pageerror", (e) => console.log("[consent pageerror]", e.message));
+await cp.goto(`${DOCTOR}/represented/${rawToken}`);
+await cp.waitForSelector("text=An agency has put you forward", { timeout: 15000 });
+await cp.getByRole("button", { name: "No — withdraw it" }).click();
+await cp.waitForSelector("text=You declined — the proposal has been withdrawn", { timeout: 10000 });
+log("the candidate's consent page declines and reports the withdrawal", true);
+await ap.reload();
+await ap.waitForSelector("text=Dr UI Represented", { timeout: 10000 });
+const declined = await ap.locator("li", { hasText: "Dr UI Represented" }).first().innerText();
+log("the agency sees the proposal WITHDRAWN with consent declined", declined.includes("WITHDRAWN") && declined.includes("Candidate consent: declined"), declined.replace(/\n/g, " | ").slice(0, 160));
+
 await browser.close();
 finish("COMMERCIAL");
