@@ -23,6 +23,7 @@ interface AgencyProposal {
   // Null until a represented (not yet registered) candidate signs up.
   candidateStatus: string | null;
   registered: boolean;
+  consent: { status: "PENDING" | "CONFIRMED" | "DECLINED"; respondedAt: string | null };
   vacancy: { id: string; status: string; startAt: string; endAt: string; facility: string; roleTemplate: string } | null;
 }
 
@@ -112,6 +113,10 @@ export default function AgencyPortal() {
                 Awaiting registration — becomes a candidate when {p.representedIdentity?.email} signs up.
               </div>
             )}
+            <div style={{ fontSize: 12, color: "#666" }}>
+              Candidate consent: <strong>{p.consent.status.toLowerCase()}</strong>
+              {p.consent.status === "PENDING" && " (confirmation link emailed to the candidate)"}
+            </div>
             {p.vacancy && (
               <div style={{ color: "#666" }}>
                 {p.vacancy.roleTemplate} @ {p.vacancy.facility} · {new Date(p.vacancy.startAt).toLocaleDateString()}

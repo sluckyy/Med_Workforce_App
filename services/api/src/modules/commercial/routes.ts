@@ -5,6 +5,17 @@ import { prisma } from "../../prisma.js";
 import { recordAuditEvent } from "../audit/index.js";
 import { agencyCoversCategory, engagementCategory, findActiveAgreement } from "./agreements.js";
 import { advanceSourcingStage, audienceAdmits, resolveSourcingState, serializeSourcingState, sourcingStagesSchema } from "./sourcing.js";
+import { createHash, randomBytes } from "node:crypto";
+import { env } from "../../config/env.js";
+import { notifyInBackground } from "../notifications/index.js";
+
+// Consent links: opaque, hashed at rest (the share-token pattern).
+function newConsentToken() {
+  const token = randomBytes(32).toString("hex");
+  return { token, hash: createHash("sha256").update(token).digest("hex") };
+}
+const hashConsentToken = (t: string) => createHash("sha256").update(t).digest("hex");
+const CONSENT_RATE_LIMIT = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } };
 
 // Agency panel administration (register/suspend an agency, author its fee
 // agreements) is a state-level procurement authority, not tied to any one
@@ -186,6 +197,136 @@ export async function resolveRepresentedProposals(
 }
 
 export function registerCommercialRoutes(app: FastifyInstance) {
+  // -------------------------------------------------------------------
+  // Candidate consent (accountless: the emailed link is the credential)
+  // -------------------------------------------------------------------
+  async function loadConsentProposal(token: string) {
+    return prisma.agencyProposal.findUnique({
+      where: { consentTokenHash: hashConsentToken(token) },
+      include: { agency: { include: { organisation: true } }, vacancy: { include: { roleTemplate: true, facility: true, organisation: true } } },
+    });
+  }
+
+  app.get("/v1/commercial/consent/:token", CONSENT_RATE_LIMIT, async (request, reply) => {
+    const { token } = request.params as { token: string };
+    const p = await loadConsentProposal(token);
+    if (!p) return reply.code(404).send({ error: "Not found" });
+    reply.send({
+      agency: p.agency.organisation.name,
+      candidateName: (p.representedIdentityJson as { displayName?: string } | null)?.displayName ?? null,
+      vacancy: p.vacancy
+        ? { roleTemplate: p.vacancy.roleTemplate.name, facility: p.vacancy.facility.name, organisation: p.vacancy.organisation.name, startAt: p.vacancy.startAt, endAt: p.vacancy.endAt }
+        : null,
+      proposalStatus: p.status,
+      consent: { status: p.consentStatus, respondedAt: p.consentRespondedAt },
+    });
+  });
+
+  app.post("/v1/commercial/consent/:token", CONSENT_RATE_LIMIT, async (request, reply) => {
+    const { token } = request.params as { token: string };
+    const parsed = z.object({ decision: z.enum(["CONFIRM", "DECLINE"]) }).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: "Invalid request", details: parsed.error.flatten() });
+    const p = await loadConsentProposal(token);
+    if (!p) return reply.code(404).send({ error: "Not found" });
+    if (p.consentStatus !== "PENDING") return reply.code(409).send({ error: `Already ${p.consentStatus.toLowerCase()}` });
+    const confirm = parsed.data.decision === "CONFIRM";
+    await prisma.$transaction([
+      prisma.agencyProposal.update({
+        where: { id: p.id },
+        data: {
+          consentStatus: confirm ? "CONFIRMED" : "DECLINED",
+          consentRespondedAt: new Date(),
+          // A decline withdraws the proposal outright (if still open).
+          ...(!confirm && p.status === AgencyProposalStatus.SUBMITTED ? { status: AgencyProposalStatus.WITHDRAWN } : {}),
+        },
+      }),
+      ...(!confirm && p.candidateId && p.status === AgencyProposalStatus.SUBMITTED
+        ? [prisma.candidate.update({ where: { id: p.candidateId }, data: { status: CandidateStatus.WITHDRAWN } })]
+        : []),
+    ]);
+    await recordAuditEvent(prisma, {
+      eventType: confirm ? "commercial.proposal.consent.confirm" : "commercial.proposal.consent.decline",
+      resourceType: "AgencyProposal",
+      resourceId: p.id,
+      outcome: "success",
+      metadata: { agencyId: p.agencyId, vacancyId: p.vacancyId, withdrawn: !confirm && p.status === AgencyProposalStatus.SUBMITTED },
+    });
+    reply.send({ consent: confirm ? "CONFIRMED" : "DECLINED", proposalStatus: !confirm && p.status === AgencyProposalStatus.SUBMITTED ? "WITHDRAWN" : p.status });
+  });
+
+  // -------------------------------------------------------------------
+  // Agency performance (AN-003): per agency, over a window
+  // -------------------------------------------------------------------
+  app.get(
+    "/v1/commercial/agencies/performance",
+    { preHandler: [app.authenticate, app.requireOrgRole(PANEL_ADMIN_ROLE, "FINANCE", WORKFORCE_ROLE)] },
+    async (request, reply) => {
+      const q = z.object({ from: z.coerce.date().optional(), to: z.coerce.date().optional() }).safeParse(request.query);
+      if (!q.success) return reply.code(400).send({ error: "Invalid request", details: q.error.flatten() });
+      const to = q.data.to ?? new Date();
+      const from = q.data.from ?? new Date(to.getTime() - 90 * 24 * 3_600_000);
+      const [agencies, proposals, bookings] = await Promise.all([
+        prisma.agency.findMany({ include: { organisation: true }, orderBy: { organisation: { name: "asc" } } }),
+        prisma.agencyProposal.findMany({
+          where: { submittedAt: { gte: from, lte: to } },
+          include: { vacancy: { include: { sourcingRuns: true } } },
+        }),
+        // Bookings carry no timestamp of their own; the window is the shift's.
+        prisma.booking.findMany({ where: { vacancy: { startAt: { gte: from, lte: to } }, sourceType: "AGENCY", commercialSnapshotJson: { not: Prisma.JsonNull } } }),
+      ]);
+      const median = (xs: number[]) => {
+        if (xs.length === 0) return null;
+        const s = [...xs].sort((a, b) => a - b);
+        const mid = Math.floor(s.length / 2);
+        return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+      };
+      // Response time: from when the vacancy was open to agencies (the first
+      // history entry of a stage admitting them, else the vacancy's own open
+      // time as recorded by its first run, else creation) to the proposal.
+      const openedToAgencies = (v: NonNullable<(typeof proposals)[number]["vacancy"]>): Date => {
+        const run = v.sourcingRuns[0];
+        const history = (run?.stageHistoryJson as Array<{ stage: string; enteredAt: string }> | null) ?? [];
+        const entry = history.find((h) => h.stage === "PANEL_AGENCY_OPEN" || h.stage === "ALL_OPEN");
+        return entry ? new Date(entry.enteredAt) : run?.openedAt ?? v.createdAt;
+      };
+      const rows = agencies.map((a) => {
+        const mine = proposals.filter((p) => p.agencyId === a.id);
+        const accepted = mine.filter((p) => p.status === AgencyProposalStatus.ACCEPTED).length;
+        const responseHours = mine.filter((p) => p.vacancy).map((p) => (p.submittedAt.getTime() - openedToAgencies(p.vacancy!).getTime()) / 3_600_000).filter((h) => h >= 0);
+        const myBookings = bookings.filter((b) => (b.commercialSnapshotJson as { agencyId?: string } | null)?.agencyId === a.id);
+        const percents = myBookings
+          .map((b) => (b.commercialSnapshotJson as { feeModel?: string; terms?: { percent?: number } } | null))
+          .filter((s) => s?.feeModel === "PERCENT" && typeof s.terms?.percent === "number")
+          .map((s) => s!.terms!.percent as number);
+        return {
+          agencyId: a.id,
+          agencyName: a.organisation.name,
+          panelStatus: a.panelStatus,
+          categories: a.categoriesJson,
+          proposals: {
+            submitted: mine.length,
+            accepted,
+            declined: mine.filter((p) => p.status === AgencyProposalStatus.DECLINED).length,
+            withdrawn: mine.filter((p) => p.status === AgencyProposalStatus.WITHDRAWN).length,
+            // Proposals made before the candidate had an account (whether or
+            // not they have registered since).
+            represented: mine.filter((p) => {
+              const idj = p.representedIdentityJson as { registered?: boolean; registeredAt?: string } | null;
+              return idj?.registered === false || !!idj?.registeredAt;
+            }).length,
+            consentConfirmed: mine.filter((p) => p.consentStatus === "CONFIRMED").length,
+            consentDeclined: mine.filter((p) => p.consentStatus === "DECLINED").length,
+          },
+          fillRate: mine.length ? Math.round((accepted / mine.length) * 1000) / 10 : null,
+          medianResponseHours: median(responseHours) === null ? null : Math.round(median(responseHours)! * 10) / 10,
+          bookings: myBookings.length,
+          averageFeePercent: percents.length ? Math.round((percents.reduce((x, y) => x + y, 0) / percents.length) * 10) / 10 : null,
+        };
+      });
+      reply.send({ from, to, agencies: rows });
+    },
+  );
+
   // -------------------------------------------------------------------
   // Sourcing policies (org-scoped) and the cascade on a vacancy
   // -------------------------------------------------------------------
@@ -536,6 +677,7 @@ export function registerCommercialRoutes(app: FastifyInstance) {
       reply.code(404).send({ error: "No registered practitioner with that email — supply representedCandidate to propose them anyway" });
       return;
     }
+    const consent = newConsentToken();
     try {
       const { candidate, proposal } = await prisma.$transaction(async (tx) => {
         const agreement = await findActiveAgreement(tx, agency.id, new Date(), category);
@@ -553,6 +695,7 @@ export function registerCommercialRoutes(app: FastifyInstance) {
               representedEmail: normalisedEmail,
               representedIdentityJson: { email: normalisedEmail, ...representedCandidate, registered: false } as Prisma.InputJsonValue,
               rateFeeSnapshotJson,
+              consentTokenHash: consent.hash,
             },
           });
           return { candidate: null, proposal };
@@ -578,10 +721,27 @@ export function registerCommercialRoutes(app: FastifyInstance) {
             representedEmail: normalisedEmail,
             representedIdentityJson: { email: practitioner.email, displayName: practitioner.displayName, registered: true },
             rateFeeSnapshotJson,
+            consentTokenHash: consent.hash,
           },
         });
         return { candidate, proposal };
       });
+      // The candidate's own say: a link to confirm or decline being put
+      // forward, sent to the address the agency gave. Not load-bearing —
+      // the proposal stands as unconfirmed until they answer — but it is
+      // what makes "represented" rest on more than the agency's word.
+      if (env.doctorWebUrl) {
+        const agencyOrg = await prisma.organisation.findUnique({ where: { id: agency.organisationId } });
+        notifyInBackground(prisma, {
+          to: normalisedEmail,
+          practitionerId: practitioner?.id,
+          subject: `${agencyOrg?.name ?? "An agency"} has put you forward for a shift`,
+          body: `${agencyOrg?.name ?? "An agency"} has proposed you to ${vacancy.organisationId ? "a health service" : ""} for ${vacancy.roleTemplate.name} (${vacancy.startAt.toLocaleString("en-AU", { timeZone: "Australia/Adelaide" })}).\n\nIf you agreed to this, confirm here; if you did not, decline and the proposal is withdrawn:\n${env.doctorWebUrl}/represented/${consent.token}\n\nNothing else happens until the health service assesses and selects a candidate.`,
+          resourceType: "AgencyProposal",
+          resourceId: proposal.id,
+          actorId: request.authUser!.id,
+        });
+      }
       await recordAuditEvent(prisma, {
         eventType: "commercial.proposal.submit",
         actorId: request.authUser!.id,
@@ -634,6 +794,7 @@ export function registerCommercialRoutes(app: FastifyInstance) {
         // Null until a represented candidate registers.
         candidateStatus: p.candidate?.status ?? null,
         registered: !!p.candidate,
+        consent: { status: p.consentStatus, respondedAt: p.consentRespondedAt },
         vacancy: p.vacancy
           ? {
               id: p.vacancy.id,
@@ -718,6 +879,7 @@ export function registerCommercialRoutes(app: FastifyInstance) {
           // Candidate row and cannot be assessed or selected until they do.
           registered: !!p.candidate,
           candidateStatus: p.candidate?.status ?? null,
+          consent: { status: p.consentStatus, respondedAt: p.consentRespondedAt },
           agencyName: p.agency.organisation.name,
           representedIdentity: p.representedIdentityJson,
           rateFeeSnapshot: p.rateFeeSnapshotJson,

@@ -1,5 +1,7 @@
 import type { Prisma, PrismaClient, SourcingRun, Vacancy } from "@prisma/client";
 import { z } from "zod";
+import { prisma as rootPrisma } from "../../prisma.js";
+import { notifyPanelOfOpenStage } from "./panel-notify.js";
 
 /**
  * The staged audience cascade the spec's vacancy state machine names
@@ -55,6 +57,21 @@ interface HistoryEntry {
   stage: string;
   enteredAt: string;
   by?: "schedule" | "staff";
+  // Set once the panel has been told this stage opened to agencies.
+  notifiedAt?: string;
+}
+
+// Marks the current stage's entry as notified and tells the panel, once.
+// Two replicas observing the same roll-forward at the same instant could
+// both send; the mark is written before the send to keep that window to
+// a single tick, and a duplicate email is the worst case.
+async function notifyIfAgenciesAdmitted(db: Db, runId: string, history: HistoryEntry[], stages: SourcingStages, vacancyId: string) {
+  const last = history[history.length - 1];
+  if (!last || last.notifiedAt) return;
+  if (!audienceAdmits(stages[last.index].audience, "AGENCY")) return;
+  last.notifiedAt = new Date().toISOString();
+  await db.sourcingRun.update({ where: { id: runId }, data: { stageHistoryJson: history as unknown as Prisma.InputJsonValue } });
+  void notifyPanelOfOpenStage(rootPrisma, vacancyId, last.stage).catch(() => undefined);
 }
 
 export interface SourcingState {
@@ -97,7 +114,7 @@ export async function startSourcingRun(db: Db, vacancy: Vacancy): Promise<Sourci
   const stages = sourcingStagesSchema.parse(policy.stagesJson);
   const now = new Date();
   const history: HistoryEntry[] = [{ index: 0, stage: stageName(stages[0].audience), enteredAt: now.toISOString(), by: "schedule" }];
-  return db.sourcingRun.create({
+  const run = await db.sourcingRun.create({
     data: {
       vacancyId: vacancy.id,
       policyId: policy.id,
@@ -107,6 +124,8 @@ export async function startSourcingRun(db: Db, vacancy: Vacancy): Promise<Sourci
       stageHistoryJson: history as unknown as Prisma.InputJsonValue,
     },
   });
+  await notifyIfAgenciesAdmitted(db, run.id, history, stages, vacancy.id);
+  return run;
 }
 
 // The vacancy's current stage, rolling any elapsed stages forward first.
@@ -143,6 +162,7 @@ export async function resolveSourcingState(db: Db, vacancyId: string, now = new 
       data: { currentStage: last.stage, stageHistoryJson: history as unknown as Prisma.InputJsonValue },
     });
   }
+  await notifyIfAgenciesAdmitted(db, run.id, history, stages, vacancyId);
   const isLast = last.index >= stages.length - 1;
   const duration = stages[last.index].durationHours;
   return {
@@ -176,6 +196,7 @@ export async function advanceSourcingStage(db: Db, vacancyId: string, now = new 
     where: { id: run.id },
     data: { currentStage: next.stage, stageHistoryJson: history as unknown as Prisma.InputJsonValue },
   });
+  await notifyIfAgenciesAdmitted(db, run.id, history, state.stages, vacancyId);
   return resolveSourcingState(db, vacancyId, now);
 }
 

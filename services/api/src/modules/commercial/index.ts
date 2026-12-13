@@ -44,11 +44,21 @@
  * the AGENCY_PROPOSED candidacy and links it. Until then the proposal is
  * visible to staff as unregistered and cannot be assessed or selected.
  *
- * Deliberately not built in this slice (documented gaps, not silent ones):
- * - The AN-003 agency performance dashboard (response/fill/cost rollups).
- * - Notifying an agency when a cascade stage opens to the panel.
- * - A represented candidate's own consent to being put forward is taken
- *   on the agency's word; nothing confirms it with the person.
+ * Panel notification (panel-notify.ts): when a cascade stage admitting
+ * agencies is entered — on open, timed roll-forward or staff advance —
+ * every ELIGIBLE agency whose categories cover the engagement is emailed
+ * through its AGENCY_USER accounts, once per stage (marked on the run's
+ * history). Candidate consent: every agency proposal emails the candidate
+ * a link to confirm or decline being put forward; a decline withdraws
+ * the proposal, and staff and agency views show the consent status.
+ * Agency performance (GET /v1/commercial/agencies/performance): per
+ * agency over a window — proposals by outcome, fill rate, median hours
+ * from open-to-agencies to submission, bookings and average fee percent.
+ *
+ * Deliberately not built (documented gaps): a cancelled vacancy does not
+ * notify agencies with open proposals; performance figures are not
+ * suppressed below a minimum count (they are commercial, not personal,
+ * and read only by procurement, finance and workforce roles).
  */
 import type { FastifyInstance } from "fastify";
 import { registerCommercialRoutes } from "./routes.js";

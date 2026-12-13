@@ -969,6 +969,12 @@ model AgencyProposal {
   // with — the key resolution matches on.
   representedEmail        String?
   representedIdentityJson Json?
+  // The candidate's own say. A consent link goes to the candidate when the
+  // proposal is made; until they confirm, staff see the proposal as
+  // unconfirmed, and a decline withdraws it. Only the token's hash is kept.
+  consentStatus           ProposalConsentStatus @default(PENDING)
+  consentTokenHash        String?              @unique
+  consentRespondedAt      DateTime?
   rateFeeSnapshotJson     Json?
   status                  AgencyProposalStatus @default(SUBMITTED)
   submittedAt             DateTime             @default(now())
@@ -982,6 +988,12 @@ enum AgencyProposalStatus {
   SUBMITTED
   WITHDRAWN
   ACCEPTED
+  DECLINED
+}
+
+enum ProposalConsentStatus {
+  PENDING
+  CONFIRMED
   DECLINED
 }
 

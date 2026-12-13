@@ -113,5 +113,45 @@ r = requests.post(f"{BASE}/v1/organisations/{org}/vacancies/{ov['id']}/sourcing/
 check("advancing past the last stage is a 409", r.status_code == 409, r.status_code)
 
 print()
+# --- panel notification when a stage opens to agencies ---------------------------------------
+# The advance to PANEL_AGENCY_OPEN above should have queued one email per AGENCY_USER of each
+# eligible agency (SKIPPED locally: no provider), recorded against the vacancy.
+rows = psql(f"""SELECT count(*) FROM "OutboundEmail" WHERE "resourceType" = 'Vacancy' AND "resourceId" = '{vac['id']}' AND "to" = 'cm-agency_user-{SUFFIX}@example.com';""")
+check("opening a stage to agencies queues a panel notification to the eligible agency's user", rows == "1", rows)
+rows = psql(f"""SELECT count(*) FROM "OutboundEmail" WHERE "resourceType" = 'Vacancy' AND "resourceId" = '{rural['id']}' AND "to" = 'cm-agency_user-{SUFFIX}@example.com';""")
+check("...but not for a vacancy outside the agency's categories", rows == "0", rows)
+requests.get(f"{BASE}/v1/commercial/agency/vacancies", headers=ag)
+rows = psql(f"""SELECT count(*) FROM "OutboundEmail" WHERE "resourceType" = 'Vacancy' AND "resourceId" = '{vac['id']}' AND "to" = 'cm-agency_user-{SUFFIX}@example.com';""")
+check("re-reading the vacancy does not notify again (once per stage)", rows == "1", rows)
+
+# --- candidate consent ---------------------------------------------------------------------------
+cons = psql(f"""SELECT count(*) FROM "OutboundEmail" WHERE "resourceType" = 'AgencyProposal' AND "resourceId" = '{rep_prop['id']}' AND "to" = '{ext_email}';""")
+check("a proposal queues a consent email to the candidate", cons == "1", cons)
+import hashlib, secrets
+raw = secrets.token_hex(32)
+psql(f"""UPDATE "AgencyProposal" SET "consentTokenHash" = '{hashlib.sha256(raw.encode()).hexdigest()}' WHERE id = '{rep_prop['id']}';""")
+r = requests.get(f"{BASE}/v1/commercial/consent/{raw}", headers=XFF)
+check("consent page data names the agency, the role and pending status", r.status_code == 200 and r.json()["agency"] == f"CM Agency {SUFFIX}" and r.json()["vacancy"]["roleTemplate"].startswith("ED role") and r.json()["consent"]["status"] == "PENDING", r.text[:160])
+check("consent token is unknown to the staff/agency lists (hash only)", "consentTokenHash" not in requests.get(f"{BASE}/v1/organisations/{org}/vacancies/{vac['id']}/agency-proposals", headers=wf).text)
+r = requests.post(f"{BASE}/v1/commercial/consent/{raw}", json={"decision": "DECLINE"}, headers=XFF)
+check("declining withdraws the proposal", r.status_code == 200 and r.json()["consent"] == "DECLINED" and r.json()["proposalStatus"] == "WITHDRAWN", r.text[:120])
+sp = next(p for p in requests.get(f"{BASE}/v1/organisations/{org}/vacancies/{vac['id']}/agency-proposals", headers=wf).json() if p["id"] == rep_prop["id"])
+check("staff see WITHDRAWN with consent declined and the candidate withdrawn", sp["status"] == "WITHDRAWN" and sp["consent"]["status"] == "DECLINED" and sp["candidateStatus"] == "WITHDRAWN", (sp["status"], sp["consent"], sp["candidateStatus"]))
+check("a second answer is refused (409)", requests.post(f"{BASE}/v1/commercial/consent/{raw}", json={"decision": "CONFIRM"}, headers=XFF).status_code == 409)
+check("decline audited", psql(f"""SELECT count(*) FROM "AuditEvent" WHERE "eventType" = 'commercial.proposal.consent.decline' AND "resourceId" = '{rep_prop['id']}';""") == "1")
+raw2 = secrets.token_hex(32)
+psql(f"""UPDATE "AgencyProposal" SET "consentTokenHash" = '{hashlib.sha256(raw2.encode()).hexdigest()}' WHERE id = '{p2['id']}';""")
+r = requests.post(f"{BASE}/v1/commercial/consent/{raw2}", json={"decision": "CONFIRM"}, headers=XFF)
+check("confirming leaves the proposal SUBMITTED with consent confirmed", r.status_code == 200 and r.json()["consent"] == "CONFIRMED" and r.json()["proposalStatus"] == "SUBMITTED", r.text[:120])
+check("an unknown consent token is 404", requests.get(f"{BASE}/v1/commercial/consent/nope", headers=XFF).status_code == 404)
+
+# --- agency performance -------------------------------------------------------------------------
+r = requests.get(f"{BASE}/v1/commercial/agencies/performance", headers=proc)
+me_row = next((a for a in r.json()["agencies"] if a["agencyId"] == agency["id"]), None)
+check("performance lists the agency with proposal counts and consent tallies", r.status_code == 200 and me_row and me_row["proposals"]["submitted"] == 2 and me_row["proposals"]["withdrawn"] == 1 and me_row["proposals"]["consentConfirmed"] == 1 and me_row["proposals"]["consentDeclined"] == 1 and me_row["proposals"]["represented"] == 1, me_row and me_row["proposals"])
+check("fill rate is 0% with nothing accepted yet, median response time is a number", me_row and me_row["fillRate"] == 0 and isinstance(me_row["medianResponseHours"], (int, float)), me_row and (me_row["fillRate"], me_row["medianResponseHours"]))
+check("an agency user cannot read performance", requests.get(f"{BASE}/v1/commercial/agencies/performance", headers=ag).status_code == 403)
+check("workforce staff can", requests.get(f"{BASE}/v1/commercial/agencies/performance", headers=wf).status_code == 200)
+
 done("COMMERCIAL")
 print(f"ORG={org}\nWF_EMAIL=cm-medical_workforce-{SUFFIX}@example.com\nAG_EMAIL=cm-agency_user-{SUFFIX}@example.com\nVAC_ID={vac['id']}\nSUFFIX={SUFFIX}")

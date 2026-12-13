@@ -16,6 +16,7 @@ import ApprovalPage from "./pages/ApprovalPage.js";
 import ShareView from "./pages/ShareView.js";
 import ForgotPassword from "./pages/ForgotPassword.js";
 import ResetPassword from "./pages/ResetPassword.js";
+import ProposalConsent from "./pages/ProposalConsent.js";
 
 const nav = [
   { to: "/", label: "Home", end: true },
@@ -48,7 +49,8 @@ function Shell() {
     location.pathname.startsWith("/approve/") ||
     location.pathname.startsWith("/shares/") ||
     location.pathname === "/forgot-password" ||
-    location.pathname.startsWith("/reset-password/");
+    location.pathname.startsWith("/reset-password/") ||
+    location.pathname.startsWith("/represented/");
 
   return (
     <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 720, margin: "0 auto", padding: 16 }}>
@@ -92,6 +94,7 @@ function Shell() {
             <Route path="/shares/:token" element={<ShareView />} />
             <Route path="/forgot-password" element={<ForgotPassword />} />
             <Route path="/reset-password/:token" element={<ResetPassword />} />
+            <Route path="/represented/:token" element={<ProposalConsent />} />
           </Routes>
         ) : loading ? (
           <p>Loading…</p>
