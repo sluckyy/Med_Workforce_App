@@ -67,6 +67,10 @@ jobs:
       - name: Migrate
         run: npx prisma migrate deploy --schema services/api/prisma/schema.prisma
 
+      - name: Seed reference data
+        # Credential definitions etc. (services/api/prisma/seed.ts, idempotent)
+        run: npm run prisma:seed --workspace services/api
+
       - name: Start API
         run: |
           (cd services/api && nohup node dist/server.js > "$RUNNER_TEMP/api.log" 2>&1 &)
