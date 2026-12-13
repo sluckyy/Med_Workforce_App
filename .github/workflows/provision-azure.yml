@@ -103,14 +103,14 @@ jobs:
       - name: Build images in ACR
         run: |
           az acr build --registry "${{ steps.infra.outputs.acrName }}" \
-            --image "medworkforce-api:$TAG" --image "medworkforce-api:latest" \
+            --image "med-workforce-api:$TAG" --image "med-workforce-api:latest" \
             --file services/api/Dockerfile .
           az acr build --registry "${{ steps.infra.outputs.acrName }}" \
-            --image "medworkforce-doctor-web:$TAG" --image "medworkforce-doctor-web:latest" \
+            --image "med-workforce-doctor-web:$TAG" --image "med-workforce-doctor-web:latest" \
             --build-arg VITE_API_BASE_URL="${{ steps.infra.outputs.apiUrl }}" \
             --file apps/doctor-web/Dockerfile .
           az acr build --registry "${{ steps.infra.outputs.acrName }}" \
-            --image "medworkforce-hospital-web:$TAG" --image "medworkforce-hospital-web:latest" \
+            --image "med-workforce-hospital-web:$TAG" --image "med-workforce-hospital-web:latest" \
             --build-arg VITE_API_BASE_URL="${{ steps.infra.outputs.apiUrl }}" \
             --file apps/hospital-web/Dockerfile .
 
@@ -129,9 +129,9 @@ jobs:
               environmentName="$ENV_NAME" \
               postgresAdminPassword="$PG_ADMIN_PASSWORD" \
               jwtSecretKey="$JWT_SECRET_KEY" \
-              apiImage="$LOGIN_SERVER/medworkforce-api:$TAG" \
-              doctorWebImage="$LOGIN_SERVER/medworkforce-doctor-web:$TAG" \
-              hospitalWebImage="$LOGIN_SERVER/medworkforce-hospital-web:$TAG" \
+              apiImage="$LOGIN_SERVER/med-workforce-api:$TAG" \
+              doctorWebImage="$LOGIN_SERVER/med-workforce-doctor-web:$TAG" \
+              hospitalWebImage="$LOGIN_SERVER/med-workforce-hospital-web:$TAG" \
             --output none
 
       - name: Smoke test

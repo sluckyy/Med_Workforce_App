@@ -1,0 +1,106 @@
+name: CI
+
+# Typechecks and builds every workspace, then runs the API suites (python,
+# tests/api) against a real Postgres and the browser suites (Playwright,
+# tests/e2e) against the built web apps. The deploy workflow only runs
+# after this has passed on main.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: devpassword
+          POSTGRES_DB: med_workforce
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:devpassword@localhost:5432/med_workforce
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: devpassword
+      PGDATABASE: med_workforce
+      JWT_SECRET_KEY: ci-only-jwt-secret-key-32-characters-min
+      MFA_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      CORS_ALLOWED_ORIGINS: http://localhost:5173,http://localhost:5174
+      DOCTOR_WEB_URL: http://localhost:5173
+      HOSPITAL_WEB_URL: http://localhost:5174
+      API_URL: http://localhost:8000
+      DOCTOR_URL: http://localhost:5173
+      HOSPITAL_URL: http://localhost:5174
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Prisma client
+        run: npm run prisma:generate
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Migrate
+        run: npx prisma migrate deploy --schema services/api/prisma/schema.prisma
+
+      - name: Seed reference data
+        # Credential definitions etc. (services/api/prisma/seed.ts, idempotent)
+        run: npm run prisma:seed --workspace services/api
+
+      - name: Start API
+        run: |
+          (cd services/api && nohup node dist/server.js > "$RUNNER_TEMP/api.log" 2>&1 &)
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:8000/health/ready && break
+            sleep 2
+          done
+          curl -fsS http://localhost:8000/health/ready
+
+      - name: Python deps
+        run: python3 -m pip install --quiet requests
+
+      - name: API suites
+        run: python3 tests/api/run.py
+
+      - name: Playwright browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Start web apps (built bundles)
+        run: |
+          (nohup npx vite preview apps/doctor-web --config apps/doctor-web/vite.config.ts --port 5173 --strictPort > "$RUNNER_TEMP/doctor.log" 2>&1 &)
+          (nohup npx vite preview apps/hospital-web --config apps/hospital-web/vite.config.ts --port 5174 --strictPort > "$RUNNER_TEMP/hospital.log" 2>&1 &)
+          for p in 5173 5174; do for i in $(seq 1 20); do curl -fsS "http://localhost:$p/" > /dev/null && break; sleep 1; done; done
+
+      - name: Browser suites
+        run: node tests/e2e/run.mjs
+
+      - name: Server logs on failure
+        if: failure()
+        run: |
+          echo "== api"; tail -n 80 "$RUNNER_TEMP/api.log" || true
+          echo "== doctor"; tail -n 20 "$RUNNER_TEMP/doctor.log" || true
+          echo "== hospital"; tail -n 20 "$RUNNER_TEMP/hospital.log" || true

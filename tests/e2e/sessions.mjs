@@ -1,0 +1,37 @@
+import { launch, log, finish, api, register, login, psql, makeOrg, makeFacility, makeAdmin, inviteStaff, publishedRoleTemplate, API, DOCTOR, HOSPITAL, PASS, SUFFIX } from "./lib.mjs";
+
+const EMAIL = `e2e-sessions-${SUFFIX}@example.com`;
+await register(EMAIL, "Dr E2E Sessions");
+const browser = await launch();
+const ctx = await browser.newContext();
+const page = await ctx.newPage();
+page.on("pageerror", (e) => console.log("[pageerror]", e.message));
+await page.goto(`${DOCTOR}`);
+// plant legacy tokens to prove they're cleared
+await page.evaluate(() => { localStorage.setItem("medworkforce.accessToken", "legacy"); localStorage.setItem("medworkforce.refreshToken", "legacy"); });
+await page.reload();
+await page.getByLabel("Email").fill(EMAIL);
+await page.getByLabel("Password").fill(PASS);
+await page.getByRole("button", { name: "Sign in" }).click();
+await page.waitForSelector("text=Sign out", { timeout: 15000 });
+const ls = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("medworkforce.")));
+log("after sign-in nothing session-bearing is in localStorage (legacy keys cleared)", ls.length === 0, JSON.stringify(ls));
+const cookies = await ctx.cookies(`${API}/v1/auth/refresh`);
+const rc = cookies.find((c) => c.name === "mwp_refresh");
+log("refresh cookie is present, httpOnly, scoped to /v1/auth", !!rc && rc.httpOnly && rc.path === "/v1/auth", JSON.stringify(rc && { httpOnly: rc.httpOnly, path: rc.path, secure: rc.secure, sameSite: rc.sameSite }));
+const visible = await page.evaluate(() => document.cookie);
+log("document.cookie cannot see it", !visible.includes("mwp_refresh"), visible);
+await page.reload();
+await page.waitForSelector("text=Sign out", { timeout: 15000 });
+log("a reload stays signed in via the cookie (memory token re-minted)", true);
+await page.getByRole("link", { name: "Passport", exact: true }).click();
+await page.waitForSelector("text=Sign out", { timeout: 10000 });
+await page.getByRole("button", { name: /Sign out/ }).click();
+await page.waitForSelector("text=Forgot your password?", { timeout: 10000 });
+const after = (await ctx.cookies(`${API}/v1/auth/refresh`)).find((c) => c.name === "mwp_refresh");
+log("sign-out clears the cookie", !after, JSON.stringify(after ?? null));
+await page.reload();
+await page.waitForSelector("text=Forgot your password?", { timeout: 10000 });
+log("after sign-out a reload shows the sign-in screen", true);
+await browser.close();
+finish("SESSION");
