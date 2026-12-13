@@ -1,6 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 import { recordAuditEvent } from "../audit/index.js";
-import { emailConfigured, sendEmail } from "./email.js";
+import { emailConfigured } from "./email.js";
+import { attemptSend } from "./queue.js";
 
 /**
  * Notifications.
@@ -23,10 +24,16 @@ import { emailConfigured, sendEmail } from "./email.js";
  * channel "none" opts them out of doctor-targeted mail; external
  * recipients (approvers, share recipients) have no preferences to consult.
  *
+ * Every send is a row in OutboundEmail (queue.ts): attempted at once, and
+ * on failure retried by the in-process worker on a widening schedule until
+ * it is DEAD — still there, with its last error, for an administrator to
+ * inspect and re-queue (GET/POST /v1/admin/outbound-email). A decision not
+ * to send (no recipient, opted out, no provider) is recorded as SKIPPED,
+ * not retried. Each attempt is still audited, so the audit trail remains
+ * a complete record and the queue is the operational view.
+ *
  * Documented gaps: email only (no SMS, so quiet hours have nothing to
- * apply to); no retry or dead-letter beyond the audit record; delivery
- * after ACS acceptance is not observed; no per-notification table — the
- * audit log is the record.
+ * apply to); delivery after ACS acceptance is not observed.
  */
 export interface Notification {
   to: string | null | undefined;
@@ -45,26 +52,38 @@ export type NotifyStatus = "sent" | "skipped" | "failed";
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function notify(prisma: PrismaClient, n: Notification): Promise<NotifyStatus> {
-  const audit = async (status: NotifyStatus, detail: Record<string, unknown>) => {
+  const skip = async (reason: string): Promise<NotifyStatus> => {
     try {
+      await prisma.outboundEmail.create({
+        data: {
+          to: n.to ?? "",
+          subject: n.subject,
+          body: n.body,
+          status: "SKIPPED",
+          lastError: reason,
+          resourceType: n.resourceType,
+          resourceId: n.resourceId,
+          actorId: n.actorId,
+          practitionerId: n.practitionerId,
+        },
+      });
       await recordAuditEvent(prisma, {
-        eventType: `notification.email.${status}`,
+        eventType: "notification.email.skipped",
         actorId: n.actorId,
         resourceType: n.resourceType,
         resourceId: n.resourceId,
-        outcome: status === "failed" ? "failure" : "success",
-        metadata: { subject: n.subject, ...detail },
+        outcome: "success",
+        metadata: { subject: n.subject, reason },
       });
     } catch (err) {
-      // The audit write itself failing must not mask the notification outcome.
-      console.error("notification audit failed", err);
+      console.error("notification skip record failed", err);
     }
-    return status;
+    return "skipped";
   };
 
   try {
     if (!n.to || !EMAIL_SHAPE.test(n.to)) {
-      return audit("skipped", { reason: n.to ? "recipient is not an email address" : "no recipient given" });
+      return skip(n.to ? "recipient is not an email address" : "no recipient given");
     }
     if (n.practitionerId) {
       const pref = await prisma.practitionerPreference.findFirst({
@@ -72,24 +91,49 @@ export async function notify(prisma: PrismaClient, n: Notification): Promise<Not
       });
       const channel = ((pref?.valueJson ?? {}) as Record<string, unknown>).channel;
       if (typeof channel === "string" && channel.toLowerCase() === "none") {
-        return audit("skipped", { reason: "practitioner opted out of notifications" });
+        return skip("practitioner opted out of notifications");
       }
     }
     if (!emailConfigured()) {
-      return audit("skipped", { reason: "email provider not configured" });
+      return skip("email provider not configured");
     }
-    const result = await sendEmail(n.to, n.subject, n.body);
-    return result.outcome === "sent"
-      ? audit("sent", { messageId: result.messageId, to: n.to })
-      : audit("failed", { reason: result.reason, to: n.to });
+    const row = await prisma.outboundEmail.create({
+      data: {
+        to: n.to,
+        subject: n.subject,
+        body: n.body,
+        status: "PENDING",
+        resourceType: n.resourceType,
+        resourceId: n.resourceId,
+        actorId: n.actorId,
+        practitionerId: n.practitionerId,
+      },
+    });
+    const after = await attemptSend(prisma, row);
+    return after.status === "SENT" ? "sent" : "failed";
   } catch (err) {
-    return audit("failed", { reason: err instanceof Error ? err.message : String(err), to: n.to });
+    // The queue row itself could not be written or attempted: audited, so
+    // the failure is never silent, and the caller's own response path is
+    // unaffected as always.
+    try {
+      await recordAuditEvent(prisma, {
+        eventType: "notification.email.failed",
+        actorId: n.actorId,
+        resourceType: n.resourceType,
+        resourceId: n.resourceId,
+        outcome: "failure",
+        metadata: { subject: n.subject, reason: err instanceof Error ? err.message : String(err), to: n.to },
+      });
+    } catch (auditErr) {
+      console.error("notification audit failed", auditErr);
+    }
+    return "failed";
   }
 }
 
-// Fire-and-forget wrapper for request handlers: the response must never
-// wait on, or fail because of, the email provider. notify() already
-// audits every outcome, including throws, so nothing is lost here.
 export function notifyInBackground(prisma: PrismaClient, n: Notification): void {
   void notify(prisma, n);
 }
+
+export { startOutboundEmailWorker, processDue, requeue } from "./queue.js";
+export { registerNotificationAdminRoutes } from "./routes.js";

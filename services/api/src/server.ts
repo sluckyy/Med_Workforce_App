@@ -2,8 +2,15 @@ import { buildApp } from "./app.js";
 import { env } from "./config/env.js";
 import { prisma } from "./prisma.js";
 import { encryptLegacyMfaSecrets, mfaKeyConfigured } from "./modules/identity/mfa-crypto.js";
+import { startOutboundEmailWorker } from "./modules/notifications/index.js";
 
 const app = buildApp();
+
+// Retries failed emails on their schedule (modules/notifications/queue.ts).
+// Hooks must be registered before listen, so the worker starts here; its
+// first tick is a minute out, by which time the server is up.
+const worker = startOutboundEmailWorker(prisma, app.log);
+app.addHook("onClose", async () => worker.stop());
 
 app
   .listen({ port: env.port, host: "0.0.0.0" })

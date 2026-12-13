@@ -1273,3 +1273,57 @@ model AuditEvent {
   @@index([resourceType, resourceId])
   @@index([occurredAt])
 }
+
+// ---------------------------------------------------------------------------
+// Operations: outbound email queue, shared rate-limit buckets
+// ---------------------------------------------------------------------------
+
+// Every email the platform tries to send (modules/notifications). A failed
+// send is retried on a backoff schedule by the in-process worker; after the
+// last attempt it is DEAD and stays visible to an administrator, who can
+// re-queue it. SKIPPED rows record a decision not to send (no recipient,
+// opted out, no provider) so "did we ever try" is answerable here as well
+// as in the audit trail.
+model OutboundEmail {
+  id             String              @id @default(uuid())
+  to             String
+  subject        String
+  body           String
+  status         OutboundEmailStatus @default(PENDING)
+  attempts       Int                 @default(0)
+  nextAttemptAt  DateTime?
+  lastError      String?
+  messageId      String?
+  resourceType   String
+  resourceId     String
+  actorId        String?
+  practitionerId String?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+  sentAt         DateTime?
+
+  @@index([status, nextAttemptAt])
+  @@index([resourceType, resourceId])
+}
+
+enum OutboundEmailStatus {
+  PENDING
+  SENT
+  RETRYING
+  DEAD
+  SKIPPED
+}
+
+// Per-route, per-client request counters for @fastify/rate-limit's custom
+// store (modules/identity/rate-limit-store.ts), so limits count across
+// every API replica instead of per process.
+model RateLimitBucket {
+  routeKey  String
+  key       String
+  count     Int
+  expiresAt DateTime
+
+  @@id([routeKey, key])
+  @@index([expiresAt])
+}
+

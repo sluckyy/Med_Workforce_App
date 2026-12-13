@@ -3,6 +3,8 @@ import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import rateLimit from "@fastify/rate-limit";
 import cookie from "@fastify/cookie";
+import { PostgresRateLimitStore } from "./modules/identity/rate-limit-store.js";
+import { registerNotificationAdminRoutes } from "./modules/notifications/index.js";
 import { env } from "./config/env.js";
 import { prisma } from "./prisma.js";
 import { registerIdentityModule } from "./modules/identity/index.js";
@@ -38,12 +40,16 @@ export function buildApp() {
   // OTP declare their own limits via `config.rateLimit` (see
   // modules/identity/routes.ts, modules/sharing/routes.ts,
   // modules/timesheet/routes.ts). Everything else is authenticated and
-  // unlimited. Counts are per process (in memory), so with N replicas the
-  // effective ceiling is N× the declared one — still a ceiling, and the
-  // account-level lockout in modules/identity/lockout.ts is what bounds
-  // attempts against one account regardless of source.
+  // unlimited. Counts live in Postgres (modules/identity/rate-limit-store),
+  // so they are shared across replicas; the account-level lockout in
+  // modules/identity/lockout.ts is what bounds attempts against one
+  // account regardless of source.
   app.register(rateLimit, {
     global: false,
+    store: PostgresRateLimitStore,
+    // A store error lets the request through (logged by Fastify) rather
+    // than failing sign-in; see the store's doc comment.
+    skipOnError: true,
     // Behind Container Apps ingress the socket peer is the proxy; the real
     // client is the first hop in X-Forwarded-For (set by the ingress, not
     // trusted from arbitrary clients because the ingress overwrites it).
@@ -89,6 +95,7 @@ export function buildApp() {
     registerFatigueModule(app);
     registerExperienceModule(app);
     registerPreferencesModule(app);
+    registerNotificationAdminRoutes(app);
   });
 
   app.get("/health", async () => ({ status: "ok" }));
