@@ -15,6 +15,12 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "lint": "npm run lint --workspaces --if-present",
     "prisma:generate": "npm run prisma:generate --workspace services/api",
-    "prisma:migrate": "npm run prisma:migrate --workspace services/api"
+    "prisma:migrate": "npm run prisma:migrate --workspace services/api",
+    "test:api": "python3 tests/api/run.py",
+    "test:e2e": "node tests/e2e/run.mjs",
+    "test": "npm run test:api && npm run test:e2e"
+  },
+  "devDependencies": {
+    "playwright": "^1.63.0"
   }
 }

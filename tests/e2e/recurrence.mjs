@@ -1,0 +1,28 @@
+import { launch, log, finish, api, register, login, psql, makeOrg, makeFacility, makeAdmin, inviteStaff, publishedRoleTemplate, API, DOCTOR, HOSPITAL, PASS, SUFFIX } from "./lib.mjs";
+
+const EMAIL = `e2e-recur-${SUFFIX}@example.com`;
+await register(EMAIL, "Dr E2E Recurrence");
+const browser = await launch();
+const page = await browser.newPage();
+page.on("pageerror", (e) => console.log("[pageerror]", e.message));
+await page.goto(`${DOCTOR}`);
+await page.getByLabel("Email").fill(EMAIL);
+await page.getByLabel("Password").fill(PASS);
+await page.getByRole("button", { name: "Sign in" }).click();
+await page.waitForSelector("text=Sign out", { timeout: 15000 });
+await page.getByRole("link", { name: "Preferences" }).click();
+await page.waitForSelector("text=Add an availability block", { timeout: 10000 });
+await page.getByLabel("From").fill("2027-01-05T18:00");
+await page.getByLabel("To").fill("2027-01-06T02:00");
+await page.getByLabel("Block status").selectOption("UNAVAILABLE");
+await page.getByLabel("Repeats").check();
+await page.getByLabel("Repeat interval").fill("2");
+await page.getByLabel("Tue").check();
+await page.getByLabel("Thu").check();
+await page.getByLabel("Until (optional)").fill("2027-06-30");
+await page.getByRole("button", { name: "Save block" }).click();
+await page.waitForSelector("text=Repeats every 2 weeks on Tue, Thu until 30 June 2027", { timeout: 10000 });
+const row = await page.locator("li", { hasText: "Repeats every" }).first().innerText();
+log("recurring block is saved from the form and listed with its rule", row.includes("UNAVAILABLE") && row.includes("Repeats every 2 weeks on Tue, Thu until 30 June 2027"), row.replace(/\n/g, " | "));
+await browser.close();
+finish("RECURRENCE");

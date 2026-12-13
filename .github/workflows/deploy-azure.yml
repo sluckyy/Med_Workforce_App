@@ -10,15 +10,16 @@ name: Deploy to Azure Container Apps
 # provisioning workflow: AZURE_RESOURCE_GROUP, AZURE_ACR_NAME, AZURE_API_APP,
 # AZURE_DOCTOR_WEB_APP, AZURE_HOSPITAL_WEB_APP.
 
+# Runs after the CI workflow has passed on main (never on a red build), or
+# by hand. Needs the AZURE_CREDENTIALS repository secret (a service
+# principal's JSON, as `az ad sp create-for-rbac --sdk-auth` prints it);
+# without it the azure/login step fails and nothing is deployed.
 on:
   workflow_dispatch:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
-    paths:
-      - "packages/**"
-      - "services/api/**"
-      - "apps/**"
-      - ".github/workflows/deploy-azure.yml"
 
 concurrency:
   group: deploy-azure
@@ -26,6 +27,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     env:
       RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP || 'med_wf_aus' }}
@@ -33,9 +35,11 @@ jobs:
       API_APP: ${{ vars.AZURE_API_APP || 'medwfpilot-api' }}
       DOCTOR_WEB_APP: ${{ vars.AZURE_DOCTOR_WEB_APP || 'medwfpilot-doctor' }}
       HOSPITAL_WEB_APP: ${{ vars.AZURE_HOSPITAL_WEB_APP || 'medwfpilot-hospital' }}
-      TAG: ${{ github.sha }}
+      TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - uses: azure/login@v2
         with:
@@ -58,16 +62,16 @@ jobs:
         run: |
           az acr build \
             --registry "$ACR_NAME" \
-            --image "medworkforce-api:$TAG" \
-            --image "medworkforce-api:latest" \
+            --image "med-workforce-api:$TAG" \
+            --image "med-workforce-api:latest" \
             --file services/api/Dockerfile .
 
       - name: Build doctor-web image in ACR
         run: |
           az acr build \
             --registry "$ACR_NAME" \
-            --image "medworkforce-doctor-web:$TAG" \
-            --image "medworkforce-doctor-web:latest" \
+            --image "med-workforce-doctor-web:$TAG" \
+            --image "med-workforce-doctor-web:latest" \
             --build-arg VITE_API_BASE_URL="$API_URL" \
             --file apps/doctor-web/Dockerfile .
 
@@ -75,8 +79,8 @@ jobs:
         run: |
           az acr build \
             --registry "$ACR_NAME" \
-            --image "medworkforce-hospital-web:$TAG" \
-            --image "medworkforce-hospital-web:latest" \
+            --image "med-workforce-hospital-web:$TAG" \
+            --image "med-workforce-hospital-web:latest" \
             --build-arg VITE_API_BASE_URL="$API_URL" \
             --file apps/hospital-web/Dockerfile .
 
@@ -86,7 +90,7 @@ jobs:
           az containerapp update \
             --name "$API_APP" \
             --resource-group "$RESOURCE_GROUP" \
-            --image "$LOGIN_SERVER/medworkforce-api:$TAG"
+            --image "$LOGIN_SERVER/med-workforce-api:$TAG"
 
       - name: Roll out doctor-web
         run: |
@@ -94,7 +98,7 @@ jobs:
           az containerapp update \
             --name "$DOCTOR_WEB_APP" \
             --resource-group "$RESOURCE_GROUP" \
-            --image "$LOGIN_SERVER/medworkforce-doctor-web:$TAG"
+            --image "$LOGIN_SERVER/med-workforce-doctor-web:$TAG"
 
       - name: Roll out hospital-web
         run: |
@@ -102,7 +106,7 @@ jobs:
           az containerapp update \
             --name "$HOSPITAL_WEB_APP" \
             --resource-group "$RESOURCE_GROUP" \
-            --image "$LOGIN_SERVER/medworkforce-hospital-web:$TAG"
+            --image "$LOGIN_SERVER/med-workforce-hospital-web:$TAG"
 
       - name: Smoke test
         run: |
