@@ -22,7 +22,8 @@ check("a later edit to the record does NOT change what the share shows (frozen s
 r = requests.get(f"{BASE}/v1/shares/view/{share['shareToken']}/pdf", headers=XFF)
 check("plain share: PDF download is 200 application/pdf with an attachment filename", r.status_code == 200 and r.headers.get("Content-Type", "").startswith("application/pdf") and "credential-pack-" in r.headers.get("Content-Disposition", ""), (r.status_code, r.headers.get("Content-Type"), r.headers.get("Content-Disposition")))
 check("...body is a real PDF of non-trivial size", r.content[:5] == b"%PDF-" and len(r.content) > 2000 and b"%%EOF" in r.content[-64:], len(r.content))
-open("/tmp/claude-0/pack.pdf", "wb").write(r.content)
+import tempfile
+open(os.path.join(tempfile.gettempdir(), "credential-pack-test.pdf"), "wb").write(r.content)
 log = requests.get(f"{BASE}/v1/shares/{share['id']}/access-log", headers=h).json()
 check("doctor's access log records OPEN, VIEW and DOWNLOAD", {e["event"] for e in log} >= {"OPEN", "VIEW", "DOWNLOAD"}, sorted({e["event"] for e in log}))
 
