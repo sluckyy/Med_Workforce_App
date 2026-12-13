@@ -47,6 +47,9 @@ param jwtSecretKey string
 @description('32-byte hex key for TOTP secrets at rest (modules/identity/mfa-crypto). Generate with: openssl rand -hex 32')
 param mfaEncryptionKey string
 
+@description('Email address that receives platform alerts (5xx rate, container restarts, database pressure). Empty creates the action group with no receivers.')
+param alertEmail string = ''
+
 @description('Container image for the API. Set by the deploy workflow; defaults to a placeholder for first deployment.')
 param apiImage string = 'mcr.microsoft.com/k8se/quickstart:latest'
 
@@ -162,7 +165,9 @@ resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview'
     administratorLoginPassword: postgresAdminPassword
     storage: { storageSizeGB: 32 }
     backup: {
-      backupRetentionDays: 7
+      // 14 days of point-in-time restore. The restore path is exercised in
+      // docs/ops/RUNBOOK.md (restore to a throwaway server, verify, delete).
+      backupRetentionDays: 14
       geoRedundantBackup: 'Disabled'
     }
     highAvailability: { mode: 'Disabled' }
@@ -428,3 +433,123 @@ output hospitalWebUrl string = 'https://${hospitalWebApp.properties.configuratio
 output postgresServer string = postgres.properties.fullyQualifiedDomainName
 output storageAccountName string = storageAccount.name
 output evidenceContainerName string = evidenceContainerName
+
+// ---------------------------------------------------------------------------
+// Alerting. One action group; metric alerts per container app on 5xx
+// responses and restarts, and on the database for CPU and storage. Thresholds
+// are pilot-scale: loud enough to notice a broken revision within minutes,
+// quiet on a single failed request.
+// ---------------------------------------------------------------------------
+resource alertActionGroup 'Microsoft.Insights/actionGroups@2023-01-01' = {
+  name: '${namePrefix}-alerts'
+  location: 'global'
+  properties: {
+    groupShortName: 'medwf'
+    enabled: true
+    emailReceivers: empty(alertEmail) ? [] : [
+      {
+        name: 'ops'
+        emailAddress: alertEmail
+        useCommonAlertSchema: true
+      }
+    ]
+  }
+}
+
+var alertedApps = [
+  { name: 'api', id: apiApp.id }
+  { name: 'doctor', id: doctorWebApp.id }
+  { name: 'hospital', id: hospitalWebApp.id }
+]
+
+resource http5xxAlerts 'Microsoft.Insights/metricAlerts@2018-03-01' = [for app in alertedApps: {
+  name: '${namePrefix}-${app.name}-5xx'
+  location: 'global'
+  properties: {
+    description: 'More than 10 HTTP 5xx responses from ${app.name} in 5 minutes'
+    severity: 2
+    enabled: true
+    scopes: [app.id]
+    evaluationFrequency: 'PT1M'
+    windowSize: 'PT5M'
+    criteria: {
+      'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'
+      allOf: [
+        {
+          name: 'Http5xx'
+          metricNamespace: 'Microsoft.App/containerApps'
+          metricName: 'Requests'
+          dimensions: [{ name: 'statusCodeCategory', operator: 'Include', values: ['5xx'] }]
+          operator: 'GreaterThan'
+          threshold: 10
+          timeAggregation: 'Total'
+        }
+      ]
+    }
+    actions: [{ actionGroupId: alertActionGroup.id }]
+  }
+}]
+
+resource restartAlerts 'Microsoft.Insights/metricAlerts@2018-03-01' = [for app in alertedApps: {
+  name: '${namePrefix}-${app.name}-restarts'
+  location: 'global'
+  properties: {
+    description: 'Container restarts on ${app.name} (crash loop or failing health probe)'
+    severity: 1
+    enabled: true
+    scopes: [app.id]
+    evaluationFrequency: 'PT5M'
+    windowSize: 'PT15M'
+    criteria: {
+      'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'
+      allOf: [
+        {
+          name: 'Restarts'
+          metricNamespace: 'Microsoft.App/containerApps'
+          metricName: 'RestartCount'
+          operator: 'GreaterThan'
+          threshold: 2
+          timeAggregation: 'Maximum'
+        }
+      ]
+    }
+    actions: [{ actionGroupId: alertActionGroup.id }]
+  }
+}]
+
+resource postgresCpuAlert 'Microsoft.Insights/metricAlerts@2018-03-01' = {
+  name: '${namePrefix}-pg-cpu'
+  location: 'global'
+  properties: {
+    description: 'Database CPU above 90% for 15 minutes'
+    severity: 2
+    enabled: true
+    scopes: [postgres.id]
+    evaluationFrequency: 'PT5M'
+    windowSize: 'PT15M'
+    criteria: {
+      'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'
+      allOf: [{ name: 'Cpu', metricNamespace: 'Microsoft.DBforPostgreSQL/flexibleServers', metricName: 'cpu_percent', operator: 'GreaterThan', threshold: 90, timeAggregation: 'Average' }]
+    }
+    actions: [{ actionGroupId: alertActionGroup.id }]
+  }
+}
+
+resource postgresStorageAlert 'Microsoft.Insights/metricAlerts@2018-03-01' = {
+  name: '${namePrefix}-pg-storage'
+  location: 'global'
+  properties: {
+    description: 'Database storage above 85% — grow the disk before writes stop'
+    severity: 1
+    enabled: true
+    scopes: [postgres.id]
+    evaluationFrequency: 'PT15M'
+    windowSize: 'PT1H'
+    criteria: {
+      'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'
+      allOf: [{ name: 'Storage', metricNamespace: 'Microsoft.DBforPostgreSQL/flexibleServers', metricName: 'storage_percent', operator: 'GreaterThan', threshold: 85, timeAggregation: 'Average' }]
+    }
+    actions: [{ actionGroupId: alertActionGroup.id }]
+  }
+}
+

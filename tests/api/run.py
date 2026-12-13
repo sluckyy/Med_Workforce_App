@@ -3,7 +3,7 @@
 import os, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = ["security", "sessions", "sharing", "recurrence", "fatigue", "preferences", "commercial"]
+SUITES = ["security", "sessions", "sharing", "recurrence", "fatigue", "preferences", "commercial", "ops"]
 selected = sys.argv[1:] or SUITES
 results = {}
 for name in selected:
