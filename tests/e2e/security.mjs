@@ -45,7 +45,7 @@ await dp.getByLabel("New password").fill(NEWPASS);
 await dp.getByRole("button", { name: "Change password" }).click();
 await dp.waitForSelector("text=Password changed. Every other device has been signed out.", { timeout: 10000 });
 // still signed in after the change (fresh pair adopted)
-await dp.getByRole("link", { name: "Passport" }).click();
+await dp.getByRole("link", { name: "Passport", exact: true }).click();
 await dp.waitForSelector("text=Sign out", { timeout: 10000 });
 log("password changed and this tab stays signed in on the fresh session", !(await dp.getByRole("button", { name: "Sign in" }).count()));
 await dp.goto(`${DOCTOR}/security`);

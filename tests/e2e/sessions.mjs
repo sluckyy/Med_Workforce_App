@@ -24,7 +24,7 @@ log("document.cookie cannot see it", !visible.includes("mwp_refresh"), visible);
 await page.reload();
 await page.waitForSelector("text=Sign out", { timeout: 15000 });
 log("a reload stays signed in via the cookie (memory token re-minted)", true);
-await page.getByRole("link", { name: "Passport" }).click();
+await page.getByRole("link", { name: "Passport", exact: true }).click();
 await page.waitForSelector("text=Sign out", { timeout: 10000 });
 await page.getByRole("button", { name: /Sign out/ }).click();
 await page.waitForSelector("text=Forgot your password?", { timeout: 10000 });
