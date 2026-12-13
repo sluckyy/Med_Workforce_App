@@ -9,3 +9,5 @@ build/
 .turbo/
 coverage/
 services/api/prisma/dev.db
+__pycache__/
+*.pyc
